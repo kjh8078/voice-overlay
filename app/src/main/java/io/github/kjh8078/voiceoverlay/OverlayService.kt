@@ -79,7 +79,22 @@ class OverlayService : Service() {
     private var fabHidden: Boolean = false
     private var opacityReceiver: BroadcastReceiver? = null
 
+    // v0.5.2: NO full-screen overlay window. The old MATCH_PARENT root
+    // swallowed every touch on screen (even where transparent), so when
+    // recognition hung the whole phone looked frozen and other apps could
+    // not be operated. Now two small NOT_TOUCH_MODAL windows: status card
+    // (top) and fan bounding box only; touches outside pass through.
+    private var fanCardWindow: View? = null
     private var fanOverlayRoot: FrameLayout? = null
+    private var cachedInstalledApps: List<InstalledLauncherApp>? = null
+    // v0.5.3: SpeechRecognizer MUST be used only from the main thread
+    // (Android API contract). v0.5.2 moved create/start/cancel/destroy to
+    // a background thread; createSpeechRecognizer off-main throws, the
+    // uncaught exception killed the process, and the 말로 button never
+    // appeared. Anti-freeze now relies on the small NOT_TOUCH_MODAL
+    // windows (v0.5.2) + watchdog, with every recognizer call try/caught
+    // so a recognizer failure can never take the button down.
+    private var recognizerGeneration: Int = 0
     private var fanStatusTitle: TextView? = null
     private var fanTranscriptText: TextView? = null
     private var fanTargetHintText: TextView? = null
@@ -229,12 +244,6 @@ class OverlayService : Service() {
     private fun applyOpacity() {
         fabButton?.alpha = opacityAlpha()
         edgeTab?.alpha = opacityAlpha()
-        fanOverlayRoot?.setBackgroundColor(dimColor())
-    }
-
-    private fun dimColor(): Int {
-        val alpha = (0x66 * opacityAlpha()).roundToInt().coerceIn(0, 255)
-        return Color.argb(alpha, 0, 0, 0)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -245,21 +254,28 @@ class OverlayService : Service() {
             return START_NOT_STICKY
         }
         if (!Settings.canDrawOverlays(this) || !hasAudioPermission()) {
+            // Never fail silently: that looked like "버튼이 아예 없어요".
+            showToast(
+                if (!Settings.canDrawOverlays(this))
+                    "말로 버튼을 띄우려면 '다른 앱 위에 표시' 권한이 필요해요. 앱 설정에서 허용해 주세요."
+                else
+                    "말로 버튼을 띄우려면 마이크 권한이 필요해요. 앱 설정에서 허용해 주세요."
+            )
             stopSelf()
             return START_NOT_STICKY
         }
 
         if (!startForegroundWithType()) return START_NOT_STICKY
 
-        if (fabButton == null) {
-            attachFloatingEdgeButton()
-            initSpeechRecognizer()
-            if (fabHidden) setFabHidden(true, announce = false)
-        }
+        // Button first, recognizer second: even if recognizer init fails,
+        // the 말로 button must be on screen.
+        ensureFabAttached()
+        initSpeechRecognizer()
         when (intent?.action) {
             ACTION_HIDE_FAB -> setFabHidden(true, announce = true)
             ACTION_SHOW_FAB -> setFabHidden(false, announce = true)
             ACTION_TOGGLE_FAB -> setFabHidden(!fabHidden, announce = true)
+            else -> if (fabHidden) setFabHidden(true, announce = false)
         }
         applyOpacity()
 
@@ -299,13 +315,11 @@ class OverlayService : Service() {
         mainHandler.removeCallbacks(listeningWatchdog)
         disarmSilenceGrace()
         currentState = OverlayState.IDLE
-        try {
-            speechRecognizer?.apply {
-                cancel()
-                destroy()
-            }
-        } catch (_: Exception) { }
+        recognizerGeneration++
+        val rec = speechRecognizer
         speechRecognizer = null
+        try { rec?.cancel() } catch (_: Exception) { }
+        try { rec?.destroy() } catch (_: Exception) { }
 
         opacityReceiver?.let {
             try { unregisterReceiver(it) } catch (_: Exception) { }
@@ -390,11 +404,11 @@ class OverlayService : Service() {
         val edgeMarginPx = dp(EDGE_MARGIN_DP)
 
         val button = TextView(this).apply {
-            text = "말하기"
+            text = "말로"
             contentDescription = "음성 입력 및 AI 앱 부채꼴 열기"
             gravity = Gravity.CENTER
             setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
             setTypeface(typeface, Typeface.BOLD)
             width = buttonSizePx
             height = buttonSizePx
@@ -477,9 +491,46 @@ class OverlayService : Service() {
             }
         }
 
-        windowManager.addView(button, params)
+        try {
+            windowManager.addView(button, params)
+        } catch (_: Exception) {
+            // e.g. overlay permission revoked between check and addView.
+            // Keep fabButton null so the next start retries instead of
+            // crashing the service (button gone for good).
+            fabButton = null
+            fabParams = null
+            showToast("말로 버튼을 띄우지 못했어요. '다른 앱 위에 표시' 권한을 확인해 주세요.")
+            return
+        }
         fabButton = button
         fabParams = params
+    }
+
+    /**
+     * Self-heal on every (re)start: after an app update the service is
+     * killed and restarted, and a stale/detached/GONE button must not
+     * leave the user with no 말로 button at all.
+     */
+    private fun ensureFabAttached() {
+        val existing = fabButton
+        if (existing == null || !existing.isAttachedToWindow) {
+            fabButton = null
+            fabParams = null
+            attachFloatingEdgeButton()
+            return
+        }
+        // Clamp a position saved on a different display size (fold/rotate).
+        fabParams?.let { params ->
+            val (screenW, screenH) = getScreenSizePx()
+            val fabSizePx = dp(FAB_SIZE_DP)
+            params.x = params.x.coerceIn(0, (screenW - fabSizePx).coerceAtLeast(0))
+            params.y = params.y.coerceIn(dp(40), (screenH - fabSizePx - dp(40)).coerceAtLeast(dp(40)))
+            try { windowManager.updateViewLayout(existing, params) } catch (_: Exception) { }
+        }
+        if (!fabHidden && currentState == OverlayState.IDLE) {
+            existing.visibility = View.VISIBLE
+        }
+        existing.alpha = opacityAlpha()
     }
 
     /**
@@ -572,23 +623,28 @@ class OverlayService : Service() {
         windowManager.updateViewLayout(button, params)
     }
 
+    /** Creates the recognizer on the MAIN thread (API requirement).
+     *  Failure is swallowed: the 말로 button stays up and tapping it
+     *  retries init instead of the whole service dying. */
     private fun initSpeechRecognizer() {
         if (speechRecognizer != null) return
         if (!SpeechRecognizer.isRecognitionAvailable(this)) {
             showToast("이 기기에서 음성 인식 서비스를 사용할 수 없습니다.")
             return
         }
-
-        speechRecognizer = SpeechRecognizer.createSpeechRecognizer(this).apply {
+        try {
+            speechRecognizer = SpeechRecognizer.createSpeechRecognizer(this).apply {
             setRecognitionListener(object : RecognitionListener {
-                override fun onReadyForSpeech(params: Bundle?) {
+                override fun onReadyForSpeech(params: Bundle?) { mainHandler.post { onReadyForSpeechMain(params) } }
+                private fun onReadyForSpeechMain(params: Bundle?) {
                     if (currentState == OverlayState.LISTENING) {
                         armInactivityWatchdog()
                         fanStatusTitle?.text = "듣고 있어요"
                     }
                 }
 
-                override fun onBeginningOfSpeech() {
+                override fun onBeginningOfSpeech() { mainHandler.post { onBeginningOfSpeechMain() } }
+                private fun onBeginningOfSpeechMain() {
                     if (currentState == OverlayState.LISTENING) {
                         fanStatusTitle?.text = "듣고 있어요"
                     }
@@ -598,13 +654,15 @@ class OverlayService : Service() {
 
                 override fun onBufferReceived(buffer: ByteArray?) = Unit
 
-                override fun onEndOfSpeech() {
+                override fun onEndOfSpeech() { mainHandler.post { onEndOfSpeechMain() } }
+                private fun onEndOfSpeechMain() {
                     if (currentState == OverlayState.LISTENING) {
                         fanStatusTitle?.text = "계속 말씀하셔도 돼요…"
                     }
                 }
 
-                override fun onError(error: Int) {
+                override fun onError(error: Int) { mainHandler.post { onErrorMain(error) } }
+                private fun onErrorMain(error: Int) {
                     recognizerActive = false
                     if (currentState != OverlayState.LISTENING) return
                     armInactivityWatchdog()
@@ -658,7 +716,8 @@ class OverlayService : Service() {
                     collapseAndCancel(showToastMessage = mapSpeechError(error))
                 }
 
-                override fun onResults(results: Bundle?) {
+                override fun onResults(results: Bundle?) { mainHandler.post { onResultsMain(results) } }
+                private fun onResultsMain(results: Bundle?) {
                     recognizerActive = false
                     if (currentState != OverlayState.LISTENING) return
                     armInactivityWatchdog()
@@ -695,7 +754,8 @@ class OverlayService : Service() {
                     }, RESTART_DELAY_MS)
                 }
 
-                override fun onPartialResults(partialResults: Bundle?) {
+                override fun onPartialResults(partialResults: Bundle?) { mainHandler.post { onPartialResultsMain(partialResults) } }
+                private fun onPartialResultsMain(partialResults: Bundle?) {
                     if (currentState != OverlayState.LISTENING) return
                     armInactivityWatchdog()
                     val partial = partialResults
@@ -721,6 +781,9 @@ class OverlayService : Service() {
 
                 override fun onEvent(eventType: Int, params: Bundle?) = Unit
             })
+            }
+        } catch (_: Exception) {
+            speechRecognizer = null
         }
     }
 
@@ -799,28 +862,34 @@ class OverlayService : Service() {
             edgeSide = edgeSide
         )
 
-        val installedApps = TargetAppRepository.queryInstalledLauncherApps(packageManager)
+        // Cache: querying all launcher apps + labels on the main thread on
+        // every open janked the first frames (tap looked dead).
+        val installedApps = cachedInstalledApps
+            ?: TargetAppRepository.queryInstalledLauncherApps(packageManager)
+                .also { cachedInstalledApps = it }
         fanIconBadges.clear()
         fanAppLookup.clear()
 
-        val root = FrameLayout(this).apply {
-            setBackgroundColor(dimColor())
-            setOnClickListener {
-                collapseAndCancel(showToastMessage = null)
-            }
+        // Fan window = bounding box of cancel anchor + items only.
+        val itemPositions = apps.mapIndexed { index, _ ->
+            val point = fanPoints[index]
+            val leftPx = (rawAnchorX + point.offsetX - itemWidthPx / 2f).roundToInt()
+                .coerceIn(dp(6), (screenW - itemWidthPx - dp(6)).coerceAtLeast(dp(6)))
+            val topPx = (anchorY + point.offsetY - itemHeightPx / 2f).roundToInt()
+                .coerceIn(topSafePx, (screenH - itemHeightPx - dp(12)).coerceAtLeast(topSafePx))
+            leftPx to topPx
         }
+        val anchorLeft = (rawAnchorX - fabSizePx / 2f).roundToInt()
+            .coerceIn(dp(8), (screenW - fabSizePx - dp(8)).coerceAtLeast(dp(8)))
+        val anchorTop = (anchorY - fabSizePx / 2f).roundToInt()
+        val fanLeft = minOf(anchorLeft, itemPositions.minOfOrNull { it.first } ?: anchorLeft)
+        val fanTop = minOf(anchorTop, itemPositions.minOfOrNull { it.second } ?: anchorTop)
+        val fanRight = maxOf(anchorLeft + fabSizePx,
+            itemPositions.maxOfOrNull { it.first + itemWidthPx } ?: (anchorLeft + fabSizePx))
+        val fanBottom = maxOf(anchorTop + fabSizePx,
+            itemPositions.maxOfOrNull { it.second + itemHeightPx } ?: (anchorTop + fabSizePx))
 
-        // Top status card (consumes touches so tapping card does not dismiss fan)
-        val cardParams = FrameLayout.LayoutParams(
-            FrameLayout.LayoutParams.MATCH_PARENT,
-            FrameLayout.LayoutParams.WRAP_CONTENT
-        ).apply {
-            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-            topMargin = dp(44)
-            marginStart = dp(16)
-            marginEnd = dp(16)
-        }
-        root.addView(statusCard, cardParams)
+        val root = FrameLayout(this)
 
         // Mirrored anchor button (tap again to collapse & cancel recognition)
         val closeAnchorBtn = TextView(this).apply {
@@ -831,52 +900,68 @@ class OverlayService : Service() {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             setTypeface(typeface, Typeface.BOLD)
             elevation = dp(8).toFloat()
+            isFocusable = false
             background = circleDrawable(COLOR_LISTENING, strokeColorHex = "#FFFFFF", strokeDp = 2)
             setOnClickListener {
                 collapseAndCancel(showToastMessage = "음성 입력을 취소했습니다.")
             }
         }
-        val anchorParams = FrameLayout.LayoutParams(fabSizePx, fabSizePx).apply {
-            leftMargin = (rawAnchorX - fabSizePx / 2f).roundToInt()
-                .coerceIn(dp(8), (screenW - fabSizePx - dp(8)).coerceAtLeast(dp(8)))
-            topMargin = (anchorY - fabSizePx / 2f).roundToInt()
-        }
-        root.addView(closeAnchorBtn, anchorParams)
+        root.addView(closeAnchorBtn, FrameLayout.LayoutParams(fabSizePx, fabSizePx).apply {
+            leftMargin = anchorLeft - fanLeft
+            topMargin = anchorTop - fanTop
+        })
 
         // Fan-out AI app icon items
         apps.forEachIndexed { index, app ->
-            val point = fanPoints[index]
             val resolved = TargetAppRepository.resolveEffectiveTarget(
                 packageManager,
                 app,
                 installedApps
             )
             fanAppLookup[app.id] = app
-
             val itemView = buildFanAppItem(resolved, iconCirclePx)
-            val leftPx = (rawAnchorX + point.offsetX - itemWidthPx / 2f).roundToInt()
-                .coerceIn(dp(6), (screenW - itemWidthPx - dp(6)).coerceAtLeast(dp(6)))
-            val topPx = (anchorY + point.offsetY - itemHeightPx / 2f).roundToInt()
-                .coerceIn(topSafePx, (screenH - itemHeightPx - dp(12)).coerceAtLeast(topSafePx))
-
-            val itemParams = FrameLayout.LayoutParams(itemWidthPx, itemHeightPx).apply {
-                leftMargin = leftPx
-                topMargin = topPx
-            }
-            root.addView(itemView, itemParams)
+            val (leftPx, topPx) = itemPositions[index]
+            root.addView(itemView, FrameLayout.LayoutParams(itemWidthPx, itemHeightPx).apply {
+                leftMargin = leftPx - fanLeft
+                topMargin = topPx - fanTop
+            })
         }
 
-        val overlayParams = WindowManager.LayoutParams(
-            WindowManager.LayoutParams.MATCH_PARENT,
-            WindowManager.LayoutParams.MATCH_PARENT,
-            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
-            PixelFormat.TRANSLUCENT
-        )
+        val notTouchModal = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+            WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
 
-        fabButton?.visibility = View.GONE
+        // Window 1: status card only (완료/닫기 live here).
+        val cardParams = WindowManager.LayoutParams(
+            cardWidthPx,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            notTouchModal,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = dp(16)
+            y = dp(44)
+        }
+        windowManager.addView(statusCard, cardParams)
+        fanCardWindow = statusCard
+
+        // Window 2: fan bounding box only; everything outside both windows
+        // remains touchable in the app underneath.
+        val overlayParams = WindowManager.LayoutParams(
+            (fanRight - fanLeft).coerceAtLeast(fabSizePx),
+            (fanBottom - fanTop).coerceAtLeast(fabSizePx),
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            notTouchModal,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = fanLeft
+            y = fanTop
+        }
         windowManager.addView(root, overlayParams)
         fanOverlayRoot = root
+
+        fabButton?.visibility = View.GONE
     }
 
     private fun buildStatusCard(): LinearLayout {
@@ -918,8 +1003,11 @@ class OverlayService : Service() {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             minWidth = dp(48)
             minimumWidth = dp(48)
-            minHeight = dp(34)
-            minimumHeight = dp(34)
+            minHeight = dp(44)
+            minimumHeight = dp(44)
+            isFocusable = false
+            isFocusableInTouchMode = false
+            elevation = dp(4).toFloat()
             setPadding(dp(10), dp(4), dp(10), dp(4))
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
@@ -938,8 +1026,11 @@ class OverlayService : Service() {
             setTypeface(typeface, Typeface.BOLD)
             minWidth = dp(52)
             minimumWidth = dp(52)
-            minHeight = dp(34)
-            minimumHeight = dp(34)
+            minHeight = dp(44)
+            minimumHeight = dp(44)
+            isFocusable = false
+            isFocusableInTouchMode = false
+            elevation = dp(4).toFloat()
             setPadding(dp(10), dp(4), dp(10), dp(4))
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
@@ -989,8 +1080,10 @@ class OverlayService : Service() {
             setTextColor(Color.WHITE)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             setTypeface(typeface, Typeface.BOLD)
-            minHeight = dp(40)
-            minimumHeight = dp(40)
+            minHeight = dp(44)
+            minimumHeight = dp(44)
+            isFocusable = false
+            isFocusableInTouchMode = false
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
                 cornerRadius = dp(10).toFloat()
@@ -1139,14 +1232,7 @@ class OverlayService : Service() {
             listeningWatchdog.run()
             return
         }
-        val recognizer = speechRecognizer ?: run {
-            initSpeechRecognizer()
-            speechRecognizer
-        }
-        if (recognizer == null) {
-            collapseAndCancel(showToastMessage = "음성 인식기를 초기화할 수 없습니다.")
-            return
-        }
+        initSpeechRecognizer()
 
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(
@@ -1168,12 +1254,23 @@ class OverlayService : Service() {
             // never endpoint and deliver no results/error, hanging the overlay.
         }
 
+        // Main thread only (API requirement). The fan windows are small
+        // and NOT_TOUCH_MODAL, so even if the engine stalls, touches
+        // outside them reach the app underneath and the watchdog closes
+        // the session; 완료/닫기/취소 stay reachable.
+        recognizerActive = true
+        armInactivityWatchdog()
+        val recognizer = speechRecognizer
+        if (recognizer == null) {
+            recognizerActive = false
+            collapseAndCancel(showToastMessage = "음성 인식기를 초기화할 수 없습니다.")
+            return
+        }
         try {
-            recognizerActive = true
             recognizer.startListening(intent)
-            armInactivityWatchdog()
         } catch (_: Exception) {
             recognizerActive = false
+            if (currentState != OverlayState.LISTENING) return
             if (accumulatedSegments.isNotEmpty()) {
                 finalizeAfterSilenceGrace()
             } else {
@@ -1218,6 +1315,7 @@ class OverlayService : Service() {
         inContinuation = false
         recognizerActive = false
         // Stop recognizer quietly; state moves on below.
+        recognizerGeneration++
         try { speechRecognizer?.stopListening() } catch (_: Exception) { }
         val chosen = selectedTargetApp
         if (chosen != null) {
@@ -1421,8 +1519,12 @@ class OverlayService : Service() {
         recognizerActive = false
         removeFanOverlay()
 
+        recognizerGeneration++
         val recognizer = speechRecognizer
         speechRecognizer = null
+        // Overlay windows are already removed above and state is IDLE, so
+        // a synchronous onError from cancel() is ignored; run cancel +
+        // destroy + recreate on the next main pass (main thread only).
         mainHandler.post {
             try { recognizer?.cancel() } catch (_: Exception) { }
             try { recognizer?.destroy() } catch (_: Exception) { }
@@ -1436,9 +1538,15 @@ class OverlayService : Service() {
     }
 
     private fun removeFanOverlay() {
+        fanCardWindow?.let { view ->
+            if (view.isAttachedToWindow) {
+                try { windowManager.removeView(view) } catch (_: Exception) { }
+            }
+        }
+        fanCardWindow = null
         fanOverlayRoot?.let { root ->
             if (root.isAttachedToWindow) {
-                windowManager.removeView(root)
+                try { windowManager.removeView(root) } catch (_: Exception) { }
             }
         }
         fanOverlayRoot = null
@@ -1542,7 +1650,7 @@ return checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.P
         private const val MAX_TOTAL_RESTARTS = 24
         private const val MAX_EMPTY_RESTARTS = 8
         private const val RESTART_DELAY_MS = 250L
-        private const val AWAITING_TIMEOUT_MS = 60_000L
+        private const val AWAITING_TIMEOUT_MS = 30_000L
 
         const val ACTION_HIDE_FAB = "io.github.kjh8078.voiceoverlay.HIDE_FAB"
         const val ACTION_SHOW_FAB = "io.github.kjh8078.voiceoverlay.SHOW_FAB"

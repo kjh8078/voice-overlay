@@ -900,9 +900,12 @@ class MainActivity : Activity() {
             return
         }
 
+        // Explicit start must always bring the 말로 button back, even if
+        // it was hidden (long-press) before an update killed the service.
         val serviceIntent = Intent(this, OverlayService::class.java)
+            .setAction(OverlayService.ACTION_SHOW_FAB)
         startForegroundService(serviceIntent)
-        Toast.makeText(this, "플로팅 오버레이를 시작했습니다.", Toast.LENGTH_SHORT).show()
+        Toast.makeText(this, "말로 버튼을 띄웠습니다.", Toast.LENGTH_SHORT).show()
     }
 
     private fun refreshStatus() {
