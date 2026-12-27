@@ -12,13 +12,11 @@ import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import android.speech.SpeechRecognizer
-import android.text.InputType
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.widget.Button
-import android.widget.EditText
 import android.widget.BaseAdapter
 import android.widget.ImageView
 import android.widget.ListView
@@ -31,19 +29,10 @@ import android.app.Activity
 import android.app.AlertDialog
 import android.widget.Switch
 
-/**
- * Shared preference keys for Voice Overlay configuration.
- *
- * Security note: This prototype uses private SharedPreferences so the skeleton stays
- * dependency-minimal. Before any real deployment, store credentials using Android Keystore
- * (or exchange short-lived tokens through your own backend). Never hardcode API keys.
- */
+/** Shared preference keys for Voice Overlay configuration (local only). */
 object VoiceOverlayPrefs {
     const val PREFS_NAME = "voice_overlay_prefs"
-    const val KEY_ENDPOINT_URL = "endpoint_url"
-    const val KEY_API_KEY = "api_key"
     const val KEY_SELECTED_APPS_JSON = "selected_apps_json"
-    const val KEY_INCLUDE_CLIPBOARD = "include_clipboard_text"
     const val KEY_OVERLAY_OPACITY = "overlay_opacity_percent"
     const val KEY_FAB_HIDDEN = "fab_hidden"
     const val ACTION_UPDATE_OPACITY = "io.github.kjh8078.voiceoverlay.UPDATE_OPACITY"
@@ -56,12 +45,14 @@ object VoiceOverlayPrefs {
     const val MAX_CONTINUATION_GRACE_MS = 10_000
     const val KEY_APPEND_MODE = "append_mode_notes"
     const val KEY_APPEND_BUFFER = "append_buffer_text"
+    const val KEY_AUTO_UPDATE_CHECK = "auto_update_check"
+    const val KEY_LAST_UPDATE_CHECK_MS = "last_update_check_ms"
 }
 
 /**
  * Entry screen that guides the user through required permissions, configures the ordered
- * AI target app list (max 7) and clipboard toggle, provides optional HTTPS endpoint settings,
- * and starts or stops [OverlayService].
+ * AI target app list (max 7), and starts or stops [OverlayService].
+ * No network, no tracking, no accessibility automation.
  */
 class MainActivity : Activity() {
 
@@ -71,27 +62,29 @@ class MainActivity : Activity() {
     private lateinit var notificationStatusText: TextView
     private lateinit var recognizerStatusText: TextView
 
-    private lateinit var includeClipboardSwitch: Switch
     private lateinit var selectedAppsSummaryText: TextView
     private lateinit var selectedAppsContainer: LinearLayout
     private lateinit var addableAppsContainer: LinearLayout
     private lateinit var addInstalledAppButton: Button
 
-    private lateinit var endpointInput: EditText
-    private lateinit var apiKeyInput: EditText
-    private lateinit var settingsStatusText: TextView
 
+    private lateinit var updateStatusText: TextView
     private var selectedApps: List<TargetApp> = emptyList()
     private var cachedInstalledApps: List<InstalledLauncherApp> = emptyList()
 
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Remove dead settings from older versions (HTTPS stub / clipboard
+        // include) so no stale credential-shaped value stays on device.
+        getSharedPreferences(VoiceOverlayPrefs.PREFS_NAME, Context.MODE_PRIVATE).edit()
+            .remove("endpoint_url").remove("api_key").remove("include_clipboard_text").apply()
         title = "Voice Overlay 설정 및 권한"
         setContentView(buildContentView())
         loadSavedSettings()
         refreshAppSections()
         refreshStatus()
+        maybeAutoCheckUpdate()
     }
 
     override fun onRequestPermissionsResult(
@@ -105,14 +98,29 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
-        // Sync clipboard toggle in case it was toggled directly from the overlay fan.
-        includeClipboardSwitch.isChecked = TargetAppRepository.loadIncludeClipboard(this)
         refreshAppSections()
         refreshStatus()
     }
 
     private fun buildContentView(): ScrollView {
         val scrollView = ScrollView(this)
+        // targetSdk 35 edge-to-edge: keep content clear of system bars.
+        scrollView.setOnApplyWindowInsetsListener { view, insets ->
+            val top: Int
+            val bottom: Int
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val bars = insets.getInsets(android.view.WindowInsets.Type.systemBars())
+                top = bars.top; bottom = bars.bottom
+            } else {
+                @Suppress("DEPRECATION")
+                top = insets.systemWindowInsetTop
+                @Suppress("DEPRECATION")
+                bottom = insets.systemWindowInsetBottom
+            }
+            view.setPadding(view.paddingLeft, top, view.paddingRight, bottom)
+            insets
+        }
+        scrollView.requestApplyInsets()
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             val pad = dp(20)
@@ -130,7 +138,11 @@ class MainActivity : Activity() {
         container.addView(sectionTitle("1. 필수 권한 안내"))
         container.addView(
             bodyText(
-                "화면 어디서나 플로팅 버튼을 표시하고 한국어 음성 지시를 인식하려면 아래 권한이 필요합니다."
+                "화면 어디서나 플로팅 버튼을 표시하고 한국어 음성 지시를 인식하려면 아래 권한이 필요합니다. " +
+                    "마이크는 버튼을 눌러 말할 때만 켜집니다.\n\n" +
+                    "Android 15 이상에서 토글이 잠겨 있거나 '액세스 거부됨'이 뜨면: " +
+                    "설정 > 앱 > 말로 AI > ⋮(오른쪽 위) > 제한된 설정 허용을 먼저 켜 주세요. " +
+                    "삼성 One UI: 설정 > 애플리케이션 > 말로 AI > ⋮ > 제한된 설정 허용."
             )
         )
 
@@ -155,8 +167,28 @@ class MainActivity : Activity() {
             }
         )
 
-        // Section 2: Overlay control & clipboard toggle
-        container.addView(sectionTitle("2. 플로팅 오버레이 및 클립보드"))
+        // Automatic update check (GitHub Releases; the app's only network use)
+        container.addView(subSectionTitle("자동 업데이트 확인"))
+        val updatePrefs = getSharedPreferences(VoiceOverlayPrefs.PREFS_NAME, Context.MODE_PRIVATE)
+        container.addView(Switch(this).apply {
+            text = "자동 업데이트 확인 (하루 1회, GitHub Releases)"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            minHeight = dp(48)
+            setPadding(0, dp(6), 0, dp(6))
+            isChecked = updatePrefs.getBoolean(VoiceOverlayPrefs.KEY_AUTO_UPDATE_CHECK, true)
+            setOnCheckedChangeListener { _, isChecked ->
+                updatePrefs.edit().putBoolean(VoiceOverlayPrefs.KEY_AUTO_UPDATE_CHECK, isChecked).apply()
+            }
+        })
+        updateStatusText = helperText(
+            "현재 버전 ${UpdateChecker.currentVersionName(this)}. 업데이트 확인은 GitHub에 최신 버전만 묻고, " +
+                "음성·텍스트는 보내지 않습니다. 새 버전이 있으면 알려만 드리고, 설치는 직접 하셔야 합니다."
+        )
+        container.addView(updateStatusText)
+        container.addView(actionButton("지금 업데이트 확인") { checkUpdate(manual = true) })
+
+        // Section 2: Overlay control
+        container.addView(sectionTitle("2. 플로팅 오버레이"))
         container.addView(
             bodyText(
                 "주 흐름은 '음성 인식 → 클립보드 복사 → 선택한 AI 앱 실행'입니다. " +
@@ -164,21 +196,11 @@ class MainActivity : Activity() {
             )
         )
 
-        includeClipboardSwitch = Switch(this).apply {
-            text = "클립보드의 텍스트 함께 보내기"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
-            minHeight = dp(48)
-            setPadding(0, dp(6), 0, dp(6))
-            setOnCheckedChangeListener { _, isChecked ->
-                TargetAppRepository.saveIncludeClipboard(this@MainActivity, isChecked)
-            }
-        }
-        container.addView(includeClipboardSwitch)
 
         container.addView(
             helperText(
-                "참고: Android 10 이상에서는 백그라운드 상태의 클립보드 읽기가 제한되어 기존 클립보드가 " +
-                    "비어 있을 수 있습니다. 이 경우 음성 인식 텍스트만 복사됩니다."
+                "참고: '클립보드 텍스트 함께 보내기'는 Android 10 이상에서 사용할 수 없어 제거했습니다. " +
+                    "말한 문장만 복사됩니다. 삼성 노트 이어쓰기는 아래 설정에서 켜고 끕니다."
             )
         )
 
@@ -344,43 +366,6 @@ class MainActivity : Activity() {
                 TargetAppRepository.saveSelectedApps(this, selectedApps)
                 renderAppSections()
                 Toast.makeText(this, "기본 앱 목록으로 초기화했습니다.", Toast.LENGTH_SHORT).show()
-            }
-        )
-
-        // Section 4: Optional HTTPS Endpoint Stub
-        container.addView(sectionTitle("4. 선택 기능: HTTPS 엔드포인트 설정"))
-        container.addView(
-            bodyText(
-                "주 흐름은 클립보드 복사 + 앱 실행입니다. 아래 HTTPS 엔드포인트 설정은 선택 기능(스텁)으로 유지됩니다. " +
-                    "API 키는 소스 코드에 포함하지 않으며 https:// 주소만 허용됩니다."
-            )
-        )
-
-        endpointInput = EditText(this).apply {
-            hint = "https://api.example.com/v1/voice-instructions"
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
-            minHeight = dp(48)
-        }
-        container.addView(endpointInput)
-
-        apiKeyInput = EditText(this).apply {
-            hint = "API 키 또는 Bearer 토큰 입력 (하드코딩 금지)"
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-            minHeight = dp(48)
-        }
-        container.addView(apiKeyInput)
-
-        settingsStatusText = statusText()
-        container.addView(settingsStatusText)
-
-        container.addView(
-            actionButton("HTTPS 설정 저장") {
-                saveSettings()
-            }
-        )
-        container.addView(
-            actionButton("저장된 API 키 삭제") {
-                clearSavedApiKey()
             }
         )
 
@@ -825,6 +810,48 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun maybeAutoCheckUpdate() {
+        val prefs = getSharedPreferences(VoiceOverlayPrefs.PREFS_NAME, Context.MODE_PRIVATE)
+        if (!prefs.getBoolean(VoiceOverlayPrefs.KEY_AUTO_UPDATE_CHECK, true)) return
+        val last = prefs.getLong(VoiceOverlayPrefs.KEY_LAST_UPDATE_CHECK_MS, 0L)
+        if (System.currentTimeMillis() - last < UpdateChecker.AUTO_CHECK_INTERVAL_MS) return
+        checkUpdate(manual = false)
+    }
+
+    private fun checkUpdate(manual: Boolean) {
+        val prefs = getSharedPreferences(VoiceOverlayPrefs.PREFS_NAME, Context.MODE_PRIVATE)
+        prefs.edit().putLong(VoiceOverlayPrefs.KEY_LAST_UPDATE_CHECK_MS, System.currentTimeMillis()).apply()
+        if (manual) updateStatusText.text = "GitHub Releases에서 최신 버전을 확인 중…"
+        val current = UpdateChecker.currentVersionName(this)
+        Thread {
+            val result = UpdateChecker.checkLatest(current)
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                when {
+                    result == null -> if (manual) {
+                        updateStatusText.text = "업데이트 확인에 실패했어요. 네트워크를 확인해 주세요."
+                    }
+                    result.isNewer -> {
+                        updateStatusText.text = "새 버전 ${result.latestTag}이(가) 있어요. 현재 $current."
+                        AlertDialog.Builder(this)
+                            .setTitle("새 버전 ${result.latestTag}")
+                            .setMessage("말로 AI 새 버전이 GitHub Releases에 올라왔어요. 다운로드 페이지로 이동할까요? 설치는 직접 하셔야 합니다.")
+                            .setPositiveButton("받으러 가기") { _, _ ->
+                                try {
+                                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(result.releaseUrl)))
+                                } catch (_: Exception) {
+                                    Toast.makeText(this, UpdateChecker.RELEASES_URL, Toast.LENGTH_LONG).show()
+                                }
+                            }
+                            .setNegativeButton("나중에", null)
+                            .show()
+                    }
+                    manual -> updateStatusText.text = "최신 버전입니다. (현재 $current, 최신 ${result.latestTag})"
+                }
+            }
+        }.start()
+    }
+
     private fun openOverlayPermissionSettings() {
         val intent = Intent(
             Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
@@ -841,43 +868,8 @@ class MainActivity : Activity() {
         requestPermissions(permissions.toTypedArray(), REQUEST_RUNTIME_PERMISSIONS)
     }
 
-    private fun saveSettings() {
-        val endpoint = endpointInput.text.toString().trim()
-        val apiKey = apiKeyInput.text.toString().trim()
-
-        if (endpoint.isNotEmpty() && !endpoint.startsWith("https://")) {
-            Toast.makeText(
-                this,
-                "보안을 위해 https:// 로 시작하는 주소만 저장할 수 있습니다.",
-                Toast.LENGTH_LONG
-            ).show()
-            return
-        }
-
-        val prefs = getSharedPreferences(VoiceOverlayPrefs.PREFS_NAME, Context.MODE_PRIVATE)
-        prefs.edit()
-            .putString(VoiceOverlayPrefs.KEY_ENDPOINT_URL, endpoint)
-            .putString(VoiceOverlayPrefs.KEY_API_KEY, apiKey)
-            .apply()
-
-        refreshSettingsStatus()
-        Toast.makeText(this, "HTTPS 선택 설정을 저장했습니다.", Toast.LENGTH_SHORT).show()
-    }
-
-    private fun clearSavedApiKey() {
-        val prefs = getSharedPreferences(VoiceOverlayPrefs.PREFS_NAME, Context.MODE_PRIVATE)
-        prefs.edit().remove(VoiceOverlayPrefs.KEY_API_KEY).apply()
-        apiKeyInput.setText("")
-        refreshSettingsStatus()
-        Toast.makeText(this, "저장된 API 키를 삭제했습니다.", Toast.LENGTH_SHORT).show()
-    }
-
     private fun loadSavedSettings() {
-        val prefs = getSharedPreferences(VoiceOverlayPrefs.PREFS_NAME, Context.MODE_PRIVATE)
-        includeClipboardSwitch.isChecked = TargetAppRepository.loadIncludeClipboard(this)
-        endpointInput.setText(prefs.getString(VoiceOverlayPrefs.KEY_ENDPOINT_URL, "").orEmpty())
-        apiKeyInput.setText(prefs.getString(VoiceOverlayPrefs.KEY_API_KEY, "").orEmpty())
-        refreshSettingsStatus()
+        // Settings are read live by OverlayService; nothing to preload.
     }
 
     private fun sendOverlayAction(action: String) {
@@ -928,17 +920,6 @@ class MainActivity : Activity() {
         recognizerStatusText.text =
             "• 기기 음성 인식 서비스 (SpeechRecognizer): ${if (recognizerAvailable) "사용 가능" else "사용 불가"}"
 
-        refreshSettingsStatus()
-    }
-
-    private fun refreshSettingsStatus() {
-        val prefs = getSharedPreferences(VoiceOverlayPrefs.PREFS_NAME, Context.MODE_PRIVATE)
-        val endpoint = prefs.getString(VoiceOverlayPrefs.KEY_ENDPOINT_URL, "").orEmpty()
-        val hasApiKey = prefs.getString(VoiceOverlayPrefs.KEY_API_KEY, "").orEmpty().isNotBlank()
-
-        val endpointLabel = if (endpoint.isBlank()) "미설정" else endpoint
-        val keyLabel = if (hasApiKey) "입력됨 (비공개)" else "미입력"
-        settingsStatusText.text = "선택 HTTPS 설정 — 엔드포인트: $endpointLabel / API 키: $keyLabel"
     }
 
     private fun hasAudioPermission(): Boolean {

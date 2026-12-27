@@ -113,27 +113,6 @@ object TargetAppListRules {
         return result
     }
 
-    /**
-     * Combines optional clipboard text with the newly recognized voice transcript.
-     *
-     * Note: On Android 10 (API 29)+, background services without input focus cannot read
-     * the system clipboard, so [clipboardText] may be null/blank even when [includeClipboard]
-     * is true. In that case this safely returns [transcript] alone.
-     */
-    fun combineTranscriptWithClipboard(
-        transcript: String,
-        clipboardText: String?,
-        includeClipboard: Boolean
-    ): String {
-        val cleanTranscript = transcript.trim()
-        if (!includeClipboard) return cleanTranscript
-        val cleanClipboard = clipboardText?.trim().orEmpty()
-        if (cleanClipboard.isEmpty() || cleanClipboard == cleanTranscript) {
-            return cleanTranscript
-        }
-        return "$cleanClipboard\n\n$cleanTranscript"
-    }
-
     fun buildInitials(displayName: String): String {
         val trimmed = displayName.trim()
         if (trimmed.isEmpty()) return "AI"
@@ -407,18 +386,6 @@ object TargetAppRepository {
         val prefs = context.getSharedPreferences(VoiceOverlayPrefs.PREFS_NAME, Context.MODE_PRIVATE)
         prefs.edit()
             .putString(VoiceOverlayPrefs.KEY_SELECTED_APPS_JSON, array.toString())
-            .apply()
-    }
-
-    fun loadIncludeClipboard(context: Context): Boolean {
-        val prefs = context.getSharedPreferences(VoiceOverlayPrefs.PREFS_NAME, Context.MODE_PRIVATE)
-        return prefs.getBoolean(VoiceOverlayPrefs.KEY_INCLUDE_CLIPBOARD, false)
-    }
-
-    fun saveIncludeClipboard(context: Context, enabled: Boolean) {
-        val prefs = context.getSharedPreferences(VoiceOverlayPrefs.PREFS_NAME, Context.MODE_PRIVATE)
-        prefs.edit()
-            .putBoolean(VoiceOverlayPrefs.KEY_INCLUDE_CLIPBOARD, enabled)
             .apply()
     }
 

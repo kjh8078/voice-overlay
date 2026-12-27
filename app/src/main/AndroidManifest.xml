@@ -7,7 +7,9 @@
     <!-- Microphone capture for Android SpeechRecognizer (runtime permission) -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
 
-    <!-- Optional HTTPS POST transmission stub to user-configured endpoint -->
+    <!-- INTERNET is used ONLY for the automatic update check against
+         GitHub Releases (plain GET, no voice/text/user data sent).
+         See PRIVACY.md. It can be turned off in settings. -->
     <uses-permission android:name="android.permission.INTERNET" />
 
     <!-- Foreground service permissions (Android 9+ and Android 14+ microphone FGS type) -->

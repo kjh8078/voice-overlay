@@ -13,10 +13,12 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.IntentFilter
 import android.content.Intent
+import android.content.res.Configuration
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.graphics.Color
 import android.graphics.PixelFormat
+import android.graphics.Rect
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
@@ -36,19 +38,11 @@ import android.view.View
 import android.view.ViewConfiguration
 import android.view.WindowManager
 import android.widget.Button
-import android.widget.CheckBox
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
-import org.json.JSONObject
-import java.io.OutputStreamWriter
-import java.net.URL
-import java.nio.charset.StandardCharsets
-import java.util.concurrent.ExecutorService
-import java.util.concurrent.Executors
-import javax.net.ssl.HttpsURLConnection
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -59,11 +53,10 @@ import kotlin.math.roundToInt
  * Primary UX flow:
  * 1) Tap floating button -> starts Korean [SpeechRecognizer] ("ko-KR") AND fans out up to 7
  *    configured target AI app icons in an arc around the button, showing "듣고 있어요" and the
- *    "클립보드의 텍스트 함께 보내기" toggle.
+ *    status card.
  * 2) User selects a target app icon either BEFORE or AFTER speech recognition completes.
  *    If recognition finishes before selection, the fan remains open waiting for selection.
- * 3) On confirmation -> optionally combines existing clipboard text (best-effort; see Android 10+
- *    note below) -> copies final text to clipboard -> opens target app via ACTION_SEND (text/plain)
+ * 3) On confirmation -> copies final text to clipboard -> opens target app via ACTION_SEND (text/plain)
  *    if resolvable, else falls back to getLaunchIntentForPackage (FLAG_ACTIVITY_NEW_TASK).
  *
  * Safety principle:
@@ -108,7 +101,7 @@ class OverlayService : Service() {
     private val silenceGraceRunnable = Runnable { finalizeAfterSilenceGrace() }
     private val graceTickRunnable = object : Runnable {
         override fun run() {
-            if (currentState != OverlayState.LISTENING || !inContinuation) return
+            if (currentState != OverlayState.LISTENING || !inContinuation || accumulatedSegments.isEmpty()) return
             val remainMs = graceDeadlineMs - System.currentTimeMillis()
             if (remainMs <= 0) return
             val remainSec = ((remainMs + 999) / 1000).toInt()
@@ -123,7 +116,6 @@ class OverlayService : Service() {
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val optionalNetworkExecutor: ExecutorService = Executors.newSingleThreadExecutor()
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -218,12 +210,18 @@ class OverlayService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        // Android 14+ background restart can deliver a null intent; never
+        // try to (re)start a microphone FGS from that state.
+        if (intent == null) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
         if (!Settings.canDrawOverlays(this) || !hasAudioPermission()) {
             stopSelf()
             return START_NOT_STICKY
         }
 
-        startForegroundWithType()
+        if (!startForegroundWithType()) return START_NOT_STICKY
 
         if (fabButton == null) {
             attachFloatingEdgeButton()
@@ -237,7 +235,36 @@ class OverlayService : Service() {
         }
         applyOpacity()
 
-        return START_STICKY
+        return START_NOT_STICKY
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        // Foldable fold/unfold and rotation change the display size under
+        // already-attached overlay windows.
+        if (currentState != OverlayState.IDLE || fanOverlayRoot != null) {
+            collapseAndCancel(showToastMessage = null)
+        }
+        val (screenW, screenH) = getScreenSizePx()
+        val fabSizePx = dp(FAB_SIZE_DP)
+        val edgeMarginPx = dp(EDGE_MARGIN_DP)
+        fabParams?.let { params ->
+            params.x = params.x.coerceIn(0, (screenW - fabSizePx).coerceAtLeast(0))
+            params.y = params.y.coerceIn(dp(40), (screenH - fabSizePx - dp(40)).coerceAtLeast(dp(40)))
+            fabButton?.let { button ->
+                try {
+                    windowManager.updateViewLayout(button, params)
+                    snapButtonToNearestEdge(button, params, fabSizePx, edgeMarginPx)
+                } catch (_: Exception) { }
+            }
+        }
+        if (fabHidden) {
+            edgeTab?.let { if (it.isAttachedToWindow) try { windowManager.removeView(it) } catch (_: Exception) { } }
+            edgeTab = null
+            edgeTabParams = null
+            showEdgeTab()
+        }
+        applyOpacity()
     }
 
     override fun onDestroy() {
@@ -268,11 +295,10 @@ class OverlayService : Service() {
             }
         }
         fabButton = null
-        optionalNetworkExecutor.shutdownNow()
         super.onDestroy()
     }
 
-    private fun startForegroundWithType() {
+    private fun startForegroundWithType(): Boolean {
         val openAppIntent = Intent(this, MainActivity::class.java)
         val pendingIntent = PendingIntent.getActivity(
             this,
@@ -298,14 +324,23 @@ class OverlayService : Service() {
             )
             .build()
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            startForeground(
-                NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
-            )
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                startForeground(
+                    NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                )
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
+            true
+        } catch (_: SecurityException) {
+            stopSelf()
+            false
+        } catch (_: IllegalStateException) {
+            stopSelf()
+            false
         }
     }
 
@@ -448,7 +483,7 @@ class OverlayService : Service() {
         val (screenW, _) = getScreenSizePx()
         val fabSizePx = dp(FAB_SIZE_DP)
         val onRight = params.x + fabSizePx / 2f >= screenW / 2f
-        val tabW = dp(16)
+        val tabW = dp(28)
         val tabH = dp(76)
         val tab = TextView(this).apply {
             text = if (onRight) "‹" else "›"
@@ -469,6 +504,13 @@ class OverlayService : Service() {
                 setStroke(dp(1), Color.WHITE)
             }
             setOnClickListener { setFabHidden(false, announce = false) }
+            // Keep the tab tappable instead of triggering the system edge
+            // back gesture (API 29+).
+            post {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && width > 0 && height > 0) {
+                    systemGestureExclusionRects = listOf(Rect(0, 0, width, height))
+                }
+            }
         }
         val tabParams = WindowManager.LayoutParams(
             tabW, tabH,
@@ -534,7 +576,27 @@ class OverlayService : Service() {
                 }
 
                 override fun onError(error: Int) {
-                    if (currentState == OverlayState.IDLE) return
+                    if (currentState != OverlayState.LISTENING) return
+                    // Silence before the FIRST segment also gets the grace
+                    // window: restart listening until the deadline instead
+                    // of cancelling on the first timeout.
+                    if (accumulatedSegments.isEmpty() && continuationEnabled() &&
+                        (error == SpeechRecognizer.ERROR_NO_MATCH ||
+                         error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT)
+                    ) {
+                        emptyContinuationRestarts++
+                        if (emptyContinuationRestarts <= MAX_EMPTY_RESTARTS &&
+                            System.currentTimeMillis() < graceDeadlineMs
+                        ) {
+                            inContinuation = true
+                            mainHandler.postDelayed({
+                                if (currentState == OverlayState.LISTENING && inContinuation && !isCollapsing) {
+                                    startListeningInternal()
+                                }
+                            }, RESTART_DELAY_MS)
+                            return
+                        }
+                    }
                     // Silence after a continuation segment = user finished.
                     // Finalize what we have instead of erroring out.
                     if (accumulatedSegments.isNotEmpty() &&
@@ -566,7 +628,7 @@ class OverlayService : Service() {
                 }
 
                 override fun onResults(results: Bundle?) {
-                    if (currentState == OverlayState.IDLE) return
+                    if (currentState != OverlayState.LISTENING) return
                     val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                     val segment = matches?.firstOrNull()?.trim().orEmpty()
                     mergeSegment(segment)
@@ -602,6 +664,7 @@ class OverlayService : Service() {
                 }
 
                 override fun onPartialResults(partialResults: Bundle?) {
+                    if (currentState != OverlayState.LISTENING) return
                     val partial = partialResults
                         ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                         ?.firstOrNull()
@@ -652,6 +715,10 @@ class OverlayService : Service() {
         emptyContinuationRestarts = 0
         disarmSilenceGrace()
         currentState = OverlayState.LISTENING
+        if (continuationEnabled()) {
+            inContinuation = true
+            armSilenceGrace()
+        }
 
         showExpandedFan(selectedApps)
         startListening()
@@ -668,15 +735,26 @@ class OverlayService : Service() {
         val itemHeightPx = dp(70)
         val radiusPx = dp(if (apps.size >= 7) 132 else 120).toFloat()
 
-        val rawAnchorX = params.x + fabSizePx / 2f
-        val rawAnchorY = params.y + fabSizePx / 2f
+        val rawAnchorX = (params.x + fabSizePx / 2f)
+            .coerceIn(itemWidthPx / 2f, (screenW - itemWidthPx / 2f).coerceAtLeast(itemWidthPx / 2f))
+        val rawAnchorY = (params.y + fabSizePx / 2f)
+            .coerceIn(dp(40).toFloat(), (screenH - dp(40)).coerceAtLeast(dp(40)).toFloat())
         val edgeSide = FanLayoutCalculator.determineEdgeSide(rawAnchorX, screenW.toFloat())
+        // Measure the actual status card so fan icons never slide under it
+        // (card height varies with font scale / transcript / locale).
+        val statusCard = buildStatusCard()
+        val cardWidthPx = (screenW - dp(32)).coerceAtLeast(dp(200))
+        statusCard.measure(
+            View.MeasureSpec.makeMeasureSpec(cardWidthPx, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
+        )
+        val topSafePx = dp(44) + statusCard.measuredHeight + dp(12)
         val anchorY = FanLayoutCalculator.clampAnchorY(
             anchorCenterY = rawAnchorY,
             screenHeight = screenH.toFloat(),
             radiusPx = radiusPx,
             itemHalfSizePx = itemHeightPx / 2f,
-            topSafePx = dp(175).toFloat(),
+            topSafePx = topSafePx.toFloat(),
             bottomSafePx = dp(72).toFloat()
         )
         val fanPoints = FanLayoutCalculator.calculateFanPoints(
@@ -696,8 +774,7 @@ class OverlayService : Service() {
             }
         }
 
-        // Top status & clipboard toggle card (consumes touches so tapping card does not dismiss fan)
-        val statusCard = buildStatusCard()
+        // Top status card (consumes touches so tapping card does not dismiss fan)
         val cardParams = FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT,
             FrameLayout.LayoutParams.WRAP_CONTENT
@@ -744,7 +821,7 @@ class OverlayService : Service() {
             val leftPx = (rawAnchorX + point.offsetX - itemWidthPx / 2f).roundToInt()
                 .coerceIn(dp(6), (screenW - itemWidthPx - dp(6)).coerceAtLeast(dp(6)))
             val topPx = (anchorY + point.offsetY - itemHeightPx / 2f).roundToInt()
-                .coerceIn(dp(150), (screenH - itemHeightPx - dp(12)).coerceAtLeast(dp(150)))
+                .coerceIn(topSafePx, (screenH - itemHeightPx - dp(12)).coerceAtLeast(topSafePx))
 
             val itemParams = FrameLayout.LayoutParams(itemWidthPx, itemHeightPx).apply {
                 leftMargin = leftPx
@@ -884,28 +961,6 @@ class OverlayService : Service() {
         }
         card.addView(continueBtn)
 
-        // Plain android.widget.CheckBox avoids AppCompat theme dependency inside a Service context.
-        val clipboardCheck = CheckBox(this).apply {
-            text = "클립보드의 텍스트 함께 보내기"
-            isChecked = TargetAppRepository.loadIncludeClipboard(this@OverlayService)
-            setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-            setOnCheckedChangeListener { _, isChecked ->
-                TargetAppRepository.saveIncludeClipboard(this@OverlayService, isChecked)
-            }
-        }
-        card.addView(clipboardCheck)
-
-        val appendCheck = CheckBox(this).apply {
-            text = "삼성 노트 이어쓰기 (새 노트 만들지 않기)"
-            isChecked = prefs().getBoolean(VoiceOverlayPrefs.KEY_APPEND_MODE, true)
-            setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-            setOnCheckedChangeListener { _, isChecked ->
-                prefs().edit().putBoolean(VoiceOverlayPrefs.KEY_APPEND_MODE, isChecked).apply()
-            }
-        }
-        card.addView(appendCheck)
 
         card.addView(TextView(this).apply {
             text = MainActivity.PRINCIPLE_NOTICE
@@ -1121,9 +1176,8 @@ class OverlayService : Service() {
 
     /**
      * Finalizes the voice utterance for [targetApp]:
-     * 1) Optionally combines existing clipboard text (best-effort under Android 10+ restrictions)
-     * 2) Copies final text to the system clipboard
-     * 3) Opens target app via ACTION_SEND (text/plain) if resolvable, else getLaunchIntentForPackage
+     * 1) Copies the recognized text to the system clipboard
+     * 2) Opens target app via ACTION_SEND (text/plain) if resolvable, else getLaunchIntentForPackage
      * 4) NEVER auto-clicks or auto-sends; reminds the user to press send manually.
      */
     private fun finalizeAndLaunch(transcript: String, targetApp: TargetApp) {
@@ -1137,13 +1191,10 @@ class OverlayService : Service() {
         selectedTargetApp = null
         pendingTranscript = null
 
-        val includeClipboard = TargetAppRepository.loadIncludeClipboard(this)
-        val existingClipboard = if (includeClipboard) readClipboardTextSafely() else null
-        val finalText = TargetAppListRules.combineTranscriptWithClipboard(
-            transcript = transcript,
-            clipboardText = existingClipboard,
-            includeClipboard = includeClipboard
-        )
+        // Android 10+ blocks clipboard reads from a non-focused overlay,
+        // so the old "include clipboard" option was removed (v0.5): only
+        // the recognized transcript is copied.
+        val finalText = transcript.trim()
 
         val resolved = TargetAppRepository.resolveEffectiveTarget(packageManager, targetApp)
         val isSamsungNotes = targetApp.id == "samsung_notes" ||
@@ -1275,27 +1326,6 @@ class OverlayService : Service() {
         showToast("복사했어요. 삼성 노트 기존 노트에 붙여넣으면 이어집니다. 누적 ${newBuffer.length}자.")
     }
 
-    /**
-     * Reads plain text currently stored in the clipboard.
-     *
-     * Android 10 (API 29)+ platform restriction:
-     * Background services without input focus are blocked from reading clipboard data and may
-     * receive null or empty [ClipboardManager.getPrimaryClip]. When unavailable, this returns
-     * null so the caller cleanly falls back to sending the voice transcript alone.
-     */
-    private fun readClipboardTextSafely(): String? {
-        return try {
-            val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-            val clip = clipboard.primaryClip ?: return null
-            if (clip.itemCount <= 0) return null
-            clip.getItemAt(0)?.coerceToText(this)?.toString()?.trim()?.takeIf { it.isNotEmpty() }
-        } catch (_: SecurityException) {
-            null
-        } catch (_: Exception) {
-            null
-        }
-    }
-
     private fun copyToClipboard(text: String) {
         try {
             val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
@@ -1360,51 +1390,6 @@ class OverlayService : Service() {
         fanAppLookup.clear()
         fabButton?.visibility = if (fabHidden) View.GONE else View.VISIBLE
         applyOpacity()
-    }
-
-    /**
-     * Optional secondary HTTPS POST stub preserved from v0.1.
-     *
-     * Not invoked by the primary clipboard + app-launch flow. Reads user-entered HTTPS URL
-     * and API key from SharedPreferences; no API key is ever hardcoded.
-     */
-    @Suppress("unused")
-    private fun sendToOptionalHttpsEndpointStub(transcript: String) {
-        val prefs = getSharedPreferences(VoiceOverlayPrefs.PREFS_NAME, Context.MODE_PRIVATE)
-        val endpointUrl = prefs.getString(VoiceOverlayPrefs.KEY_ENDPOINT_URL, "").orEmpty().trim()
-        val apiKey = prefs.getString(VoiceOverlayPrefs.KEY_API_KEY, "").orEmpty().trim()
-        if (!endpointUrl.startsWith("https://") || apiKey.isBlank()) return
-
-        val payload = JSONObject().apply {
-            put("text", transcript)
-            put("locale", "ko-KR")
-            put("timestampMs", System.currentTimeMillis())
-        }.toString()
-
-        optionalNetworkExecutor.execute {
-            var connection: HttpsURLConnection? = null
-            try {
-                val url = URL(endpointUrl)
-                connection = (url.openConnection() as HttpsURLConnection).apply {
-                    requestMethod = "POST"
-                    connectTimeout = 10_000
-                    readTimeout = 15_000
-                    doOutput = true
-                    setRequestProperty("Content-Type", "application/json; charset=utf-8")
-                    setRequestProperty("Accept", "application/json")
-                    setRequestProperty("Authorization", "Bearer $apiKey")
-                }
-                OutputStreamWriter(connection.outputStream, StandardCharsets.UTF_8).use { writer ->
-                    writer.write(payload)
-                    writer.flush()
-                }
-                connection.responseCode
-            } catch (_: Exception) {
-                // Optional stub: ignore background failure.
-            } finally {
-                connection?.disconnect()
-            }
-        }
     }
 
     private fun getScreenSizePx(): Pair<Int, Int> {
