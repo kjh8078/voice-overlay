@@ -1,0 +1,65 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="io.github.kjh8078.voiceoverlay">
+
+    <!-- Floating overlay button over other apps (requires user grant in System Settings) -->
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+
+    <!-- Microphone capture for Android SpeechRecognizer (runtime permission) -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+
+    <!-- Optional HTTPS POST transmission stub to user-configured endpoint -->
+    <uses-permission android:name="android.permission.INTERNET" />
+
+    <!-- Foreground service permissions (Android 9+ and Android 14+ microphone FGS type) -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+
+    <!-- Required on Android 13+ (API 33+) to display the foreground service notification -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+    <!--
+        Android 11+ (API 30+) package visibility declarations:
+        1) RecognitionService so SpeechRecognizer.isRecognitionAvailable() works
+        2) MAIN/LAUNCHER so Settings can list installed apps and resolve unlinked labels
+        3) ACTION_SEND (text/plain) so OverlayService can check if target apps accept shared text
+    -->
+    <queries>
+        <intent>
+            <action android:name="android.speech.RecognitionService" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.SEND" />
+            <data android:mimeType="text/plain" />
+        </intent>
+    </queries>
+
+    <!-- No AccessibilityService is declared: this app never auto-clicks or auto-sends. -->
+    <application
+        android:allowBackup="false"
+        android:label="말로 AI" android:icon="@mipmap/ic_launcher_v6" android:roundIcon="@mipmap/ic_launcher_v6_round"
+        android:supportsRtl="true"
+        android:theme="@android:style/Theme.Material.Light.DarkActionBar"
+        android:usesCleartextTraffic="false">
+
+        <activity
+            android:name=".MainActivity"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <service
+            android:name=".OverlayService"
+            android:enabled="true"
+            android:exported="false"
+            android:foregroundServiceType="microphone" />
+
+    </application>
+
+</manifest>
