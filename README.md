@@ -4,6 +4,9 @@
 
 > 전송은 AI 앱에서 직접 누르세요. 이 앱은 대신 누르지 않습니다.
 
+## 다운로드
+최신 APK는 GitHub Releases에서 받으세요: https://github.com/kjh8078/voice-overlay/releases/latest
+
 ## 핵심 기능
 - 가장자리 플로팅 버튼 탭 → 한국어 음성 인식
 - 부채꼴로 펼쳐지는 대상 앱 선택 (최대 7개, 순서 지정)
@@ -23,7 +26,7 @@
 
 ## 설치
 1. GitHub Releases에서 `VoiceOverlay-v0.4.1.apk` 다운로드
-   https://github.com/kjh8078/voice-overlay/releases
+   https://github.com/kjh8078/voice-overlay/releases/latest
 2. 다운로드한 APK 열기
 3. "출처를 알 수 없는 앱" / "이 출처 허용"이 뜨면 **설치하는 동안만 잠시 허용** 켜기
    (설정 > 앱 > 특별한 접근 > 알 수 없는 앱 설치 > 사용한 브라우저/파일 앱 > 이 출처 허용)
