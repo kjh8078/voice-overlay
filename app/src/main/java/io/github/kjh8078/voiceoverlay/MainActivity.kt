@@ -29,7 +29,7 @@ import android.app.Activity
 import android.app.AlertDialog
 import android.widget.Switch
 
-/** Shared preference keys for Voice Overlay configuration (local only). */
+/** Shared preference keys for 말로 AI configuration (local only). */
 object VoiceOverlayPrefs {
     const val PREFS_NAME = "voice_overlay_prefs"
     const val KEY_SELECTED_APPS_JSON = "selected_apps_json"
@@ -41,7 +41,10 @@ object VoiceOverlayPrefs {
     const val KEY_CONTINUATION_ENABLED = "continuation_enabled"
     const val KEY_CONTINUATION_GRACE_MS = "continuation_grace_ms_v2"
     const val DEFAULT_CONTINUATION_GRACE_MS = 8_000
-    const val MIN_CONTINUATION_GRACE_MS = 2_000
+    // v0.5.10: the speech code never honours less than the 3s minimum silence
+    // (OverlayService.MIN_SILENCE_END_MS), so the setting's minimum is 3s too
+    // (the UI used to offer 2s while 3s was actually applied).
+    const val MIN_CONTINUATION_GRACE_MS = 3_000
     const val MAX_CONTINUATION_GRACE_MS = 15_000
     const val KEY_APPEND_MODE = "append_mode_notes"
     const val KEY_APPEND_BUFFER = "append_buffer_text"
@@ -79,7 +82,7 @@ class MainActivity : Activity() {
         // include) so no stale credential-shaped value stays on device.
         getSharedPreferences(VoiceOverlayPrefs.PREFS_NAME, Context.MODE_PRIVATE).edit()
             .remove("endpoint_url").remove("api_key").remove("include_clipboard_text").apply()
-        title = "Voice Overlay 설정 및 권한"
+        title = "말로 AI 설정 및 권한"
         setContentView(buildContentView())
         loadSavedSettings()
         refreshAppSections()
@@ -259,7 +262,7 @@ class MainActivity : Activity() {
         renderGraceLabel(savedGrace)
         container.addView(graceLabel)
         container.addView(SeekBar(this).apply {
-            // 2.0s..10.0s in 0.5s steps
+            // 3.0s..15.0s in 0.5s steps
             max = (VoiceOverlayPrefs.MAX_CONTINUATION_GRACE_MS - VoiceOverlayPrefs.MIN_CONTINUATION_GRACE_MS) / 500
             progress = (savedGrace - VoiceOverlayPrefs.MIN_CONTINUATION_GRACE_MS) / 500
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {

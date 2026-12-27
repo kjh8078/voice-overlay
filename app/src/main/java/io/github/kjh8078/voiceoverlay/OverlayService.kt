@@ -78,6 +78,11 @@ class OverlayService : Service() {
     private var edgeTabParams: WindowManager.LayoutParams? = null
     private var fabHidden: Boolean = false
     private var opacityReceiver: BroadcastReceiver? = null
+    // v0.5.10: bottom "× 종료" drop target shown while the 말로 button is
+    // being dragged; dropping the button on it stops the service.
+    private var dismissTarget: TextView? = null
+    private var dismissTargetParams: WindowManager.LayoutParams? = null
+    private var dismissTargetHighlighted: Boolean = false
 
     // v0.5.2: NO full-screen overlay window. The old MATCH_PARENT root
     // swallowed every touch on screen (even where transparent), so when
@@ -136,6 +141,17 @@ class OverlayService : Service() {
     // restart with no new partial) let the deadline expire mid-sentence.
     private var lastVoiceActivityMs: Long = 0L
     private var lastWatchdogArmMs: Long = 0L
+    // v0.5.10: RMS (microphone level) is only an "audio is still arriving"
+    // hint for the inactivity watchdog. It must NOT move lastVoiceActivityMs
+    // (the silence deadline): in a car / cafe / TV the ambient level stays
+    // above the threshold forever, so the v0.5.7 RMS stamp kept the 8s
+    // auto-complete from firing and dragged every noisy session to the
+    // 120s cap. The deadline now follows real speech events only.
+    private var lastRmsActivityMs: Long = 0L
+    // v0.5.10: consecutive non-pause recognition failures of the same error
+    // code in one session (see onErrorMain).
+    private var consecutiveTransientErrors: Int = 0
+    private var lastTransientErrorCode: Int = -1
     private var emptyContinuationRestarts: Int = 0
     // v0.5.1 anti-freeze: recognizer session bookkeeping. A hung engine
     // (no onResults/onError) or a partial->error->restart loop used to keep
@@ -186,10 +202,17 @@ class OverlayService : Service() {
                 mergeSegment(lastPartial)
                 finalizeAfterSilenceGrace()
             } else if (accumulatedSegments.isEmpty()) {
-                collapseAndCancel(showToastMessage = "30초 동안 음성이 없어 닫았어요. 다시 눌러 주세요.")
+                collapseAndCancel(showToastMessage = noSpeechCloseMessage())
             }
         }
     }
+    /** v0.5.10: tell the real reason when listening ends with no words:
+     *  the 30s first-speech window expired, or the 120s session cap was hit
+     *  (the old text always said "30초" even after a 120s session). */
+    private fun noSpeechCloseMessage(): String =
+        if (System.currentTimeMillis() - sessionStartedAtMs >= SESSION_CAP_MS) SESSION_CAP_TOAST
+        else "30초 동안 음성이 없어 닫았어요. 다시 눌러 주세요."
+
     private val graceTickRunnable = object : Runnable {
         override fun run() {
             // v0.5.7: never let the tick chain die mid-session (it used to
@@ -273,22 +296,26 @@ class OverlayService : Service() {
     }
 
     private val listeningWatchdog: Runnable = Runnable {
+        val now = System.currentTimeMillis()
+        val voiceRecent = lastVoiceActivityMs > 0L && now - lastVoiceActivityMs < silenceEndMs()
+        val rmsRecent = lastRmsActivityMs > 0L && now - lastRmsActivityMs < silenceEndMs()
         if (currentState == OverlayState.LISTENING &&
-            lastVoiceActivityMs > 0L &&
-            System.currentTimeMillis() - lastVoiceActivityMs < silenceEndMs() &&
-            System.currentTimeMillis() - sessionStartedAtMs < SESSION_CAP_MS
+            (voiceRecent || rmsRecent) &&
+            now - sessionStartedAtMs < SESSION_CAP_MS
         ) {
-            // v0.5.7: voice is still arriving (RMS) even if the engine
-            // sent no partial/result: that is not a hung engine.
+            // v0.5.10: real speech OR a recent microphone level (RMS) means
+            // the engine is still receiving audio, not hung. RMS only keeps
+            // this watchdog from firing; it no longer moves the silence
+            // deadline (see lastRmsActivityMs).
             armInactivityWatchdog()
         } else if (currentState == OverlayState.LISTENING && initialListenArmed &&
-            System.currentTimeMillis() < graceDeadlineMs
+            now < graceDeadlineMs
         ) {
             // Still inside the 30s start window: the initial timeout
             // runnable is the bound here, not the inactivity watchdog.
             mainHandler.postDelayed(
                 listeningWatchdog,
-                (graceDeadlineMs - System.currentTimeMillis() + 500L).coerceAtLeast(500L)
+                (graceDeadlineMs - now + 500L).coerceAtLeast(500L)
             )
         } else if (currentState == OverlayState.LISTENING) {
             // No recognizer callback for INACTIVITY_TIMEOUT_MS, or the
@@ -298,7 +325,11 @@ class OverlayService : Service() {
                 if (accumulatedSegments.isEmpty()) mergeSegment(lastPartial)
                 finalizeAfterSilenceGrace()
             } else {
-                collapseAndCancel(showToastMessage = "음성 입력이 멈춰서 닫았어요. 다시 눌러 주세요.")
+                collapseAndCancel(
+                    showToastMessage = if (now - sessionStartedAtMs >= SESSION_CAP_MS)
+                        SESSION_CAP_TOAST
+                    else "음성 입력이 멈춰서 닫았어요. 다시 눌러 주세요."
+                )
             }
         } else if (currentState == OverlayState.AWAITING_TARGET) {
             // v0.5.4 (N5): never drop a dictated sentence on timeout.
@@ -525,6 +556,9 @@ class OverlayService : Service() {
         val sizeChanged = screenW != lastScreenW || screenH != lastScreenH
         lastScreenW = screenW
         lastScreenH = screenH
+        // v0.5.10: a screen resize (fold/unfold/rotation) invalidates the
+        // bottom drop target position; drop it (the next drag shows it again).
+        if (sizeChanged) hideDismissTarget()
         if (sizeChanged && (currentState != OverlayState.IDLE || fanOverlayRoot != null)) {
             collapseAndCancel(showToastMessage = null)
         }
@@ -565,6 +599,7 @@ class OverlayService : Service() {
             try { unregisterReceiver(it) } catch (_: Exception) { }
         }
         opacityReceiver = null
+        hideDismissTarget()
         removeFanOverlay()
         safeRemoveView(edgeTab)
         edgeTab = null
@@ -583,7 +618,7 @@ class OverlayService : Service() {
         )
 
         val notification: Notification = Notification.Builder(this, CHANNEL_ID)
-            .setContentTitle("Voice Overlay 실행 중")
+            .setContentTitle("말로 AI 실행 중")
             .setContentText("가장자리 플로팅 버튼을 눌러 말하고 AI 앱을 선택하세요.")
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .setContentIntent(pendingIntent)
@@ -622,7 +657,7 @@ class OverlayService : Service() {
     private fun createNotificationChannel() {
         val channel = NotificationChannel(
             CHANNEL_ID,
-            "Voice Overlay Service",
+            "말로 AI 서비스",
             NotificationManager.IMPORTANCE_LOW
         ).apply {
             description = "플로팅 음성 입력 오버레이 유지용 알림"
@@ -697,10 +732,20 @@ class OverlayService : Service() {
                         mainHandler.removeCallbacks(longPressRunnable)
                     }
                     if (isDragging) {
+                        // v0.5.10: while dragging, show the bottom "× 종료"
+                        // drop target and highlight it when the button is
+                        // over it.
+                        showDismissTarget()
                         val (curW, curH) = getScreenSizePx()
                         params.x = (initialX + dx).coerceIn(0, (curW - buttonSizePx).coerceAtLeast(0))
                         params.y = (initialY + dy).coerceIn(dp(40), (curH - buttonSizePx - dp(40)).coerceAtLeast(dp(40)))
                         safeUpdateView(button, params)
+                        updateDismissTargetHighlight(
+                            isOverDismissTarget(
+                                params.x + buttonSizePx / 2f,
+                                params.y + buttonSizePx / 2f
+                            )
+                        )
                     }
                     true
                 }
@@ -710,7 +755,20 @@ class OverlayService : Service() {
                     if (longPressFired) {
                         // Already hidden by long-press; swallow the release.
                     } else if (isDragging) {
-                        snapButtonToNearestEdge(button, params, buttonSizePx, edgeMarginPx)
+                        val dropOnTarget = dismissTarget != null &&
+                            isOverDismissTarget(
+                                params.x + buttonSizePx / 2f,
+                                params.y + buttonSizePx / 2f
+                            )
+                        hideDismissTarget()
+                        if (dropOnTarget) {
+                            // v0.5.10: dropped on the bottom "× 종료" target ->
+                            // stop the overlay service and remove the 말로 button.
+                            showToast("말로 AI를 종료했어요")
+                            stopSelf()
+                        } else {
+                            snapButtonToNearestEdge(button, params, buttonSizePx, edgeMarginPx)
+                        }
                     } else {
                         onFloatingButtonTapped()
                     }
@@ -719,6 +777,7 @@ class OverlayService : Service() {
 
                 MotionEvent.ACTION_CANCEL -> {
                     mainHandler.removeCallbacks(longPressRunnable)
+                    hideDismissTarget()
                     true
                 }
                 else -> false
@@ -858,6 +917,85 @@ class OverlayService : Service() {
         safeUpdateView(button, params)
     }
 
+    /** v0.5.10: bottom "× 종료" drop target, shown while the 말로 button is
+     *  being dragged (messenger-bubble style). It is a small NOT_FOCUSABLE |
+     *  NOT_TOUCHABLE overlay window, so it never steals touches from the app
+     *  underneath. Dropping the button on it stops the service. */
+    private fun showDismissTarget() {
+        if (dismissTarget != null) return
+        val (screenW, screenH) = getScreenSizePx()
+        val targetW = dp(DISMISS_TARGET_W_DP)
+        val targetH = dp(DISMISS_TARGET_H_DP)
+        val bottomMargin = dp(DISMISS_TARGET_BOTTOM_MARGIN_DP)
+        val view = TextView(this).apply {
+            text = DISMISS_TARGET_LABEL
+            contentDescription = "여기에 놓으면 말로 AI를 종료합니다"
+            gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
+            setTypeface(typeface, Typeface.BOLD)
+            elevation = dp(12).toFloat()
+            background = dismissTargetDrawable(highlighted = false)
+        }
+        val params = WindowManager.LayoutParams(
+            targetW,
+            targetH,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            // Centered horizontally; leave room for the navigation bar /
+            // gesture area at the bottom.
+            x = ((screenW - targetW) / 2).coerceAtLeast(0)
+            y = (screenH - targetH - bottomMargin).coerceAtLeast(dp(40))
+        }
+        if (!safeAddView(view, params)) return
+        dismissTarget = view
+        dismissTargetParams = params
+        dismissTargetHighlighted = false
+    }
+
+    private fun hideDismissTarget() {
+        safeRemoveView(dismissTarget)
+        dismissTarget = null
+        dismissTargetParams = null
+        dismissTargetHighlighted = false
+    }
+
+    private fun updateDismissTargetHighlight(highlighted: Boolean) {
+        if (dismissTargetHighlighted == highlighted) return
+        dismissTargetHighlighted = highlighted
+        val view = dismissTarget ?: return
+        view.text = if (highlighted) DISMISS_TARGET_LABEL_ACTIVE else DISMISS_TARGET_LABEL
+        view.background = dismissTargetDrawable(highlighted)
+        view.scaleX = if (highlighted) 1.08f else 1f
+        view.scaleY = if (highlighted) 1.08f else 1f
+    }
+
+    private fun dismissTargetDrawable(highlighted: Boolean): GradientDrawable =
+        GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(DISMISS_TARGET_H_DP / 2).toFloat()
+            setColor(safeParseColor(if (highlighted) "#FFC81E1E" else "#E60B0D10"))
+            setStroke(
+                dp(if (highlighted) 3 else 2),
+                safeParseColor(if (highlighted) "#FDE047" else "#FFFFFF")
+            )
+        }
+
+    /** True when the FAB center is on (or within a finger-friendly margin of)
+     *  the bottom drop target. */
+    private fun isOverDismissTarget(centerX: Float, centerY: Float): Boolean {
+        val p = dismissTargetParams ?: return false
+        val marginPx = dp(24)
+        return centerX >= p.x - marginPx &&
+            centerX <= p.x + p.width + marginPx &&
+            centerY >= p.y - marginPx &&
+            centerY <= p.y + p.height + marginPx
+    }
+
     /** Creates the recognizer on the MAIN thread (API requirement).
      *  Failure is swallowed: the 말로 button stays up and tapping it
      *  retries init instead of the whole service dying. */
@@ -895,13 +1033,15 @@ class OverlayService : Service() {
                 override fun onRmsChanged(rmsdB: Float) { mainHandler.post { onRmsChangedMain(rmsdB) } }
                 private fun onRmsChangedMain(rmsdB: Float) {
                     if (currentState != OverlayState.LISTENING) return
-                    // v0.5.7: RMS is the real "still speaking" signal.
-                    // Silence sits near/below ~0dB on Android engines;
-                    // speech is well above. Stamp voice activity only;
-                    // the deadline checker + 250ms tick do the rest, so
-                    // frequent RMS callbacks stay cheap.
+                    // v0.5.10: RMS is only an "audio is still arriving" hint
+                    // for the inactivity watchdog. It does NOT touch
+                    // lastVoiceActivityMs / the silence deadline: ambient
+                    // noise (car, cafe, TV) stays above the threshold forever
+                    // and used to hold the 8s auto-complete at "8초" until
+                    // the 120s cap. The deadline now follows real speech
+                    // events (beginning / partial / results) only.
                     if (rmsdB >= VOICE_RMS_THRESHOLD_DB) {
-                        lastVoiceActivityMs = System.currentTimeMillis()
+                        lastRmsActivityMs = System.currentTimeMillis()
                         if (System.currentTimeMillis() - lastWatchdogArmMs > 5_000L) {
                             armInactivityWatchdog()
                         }
@@ -934,6 +1074,35 @@ class OverlayService : Service() {
                         collapseAndCancel(showToastMessage = mapSpeechError(error))
                         return
                     }
+                    // v0.5.10: a repeated real failure (network / audio /
+                    // client / server / rate limit...) used to be retried
+                    // silently until the deadline and ended with "인식된
+                    // 문장이 없습니다", hiding the cause. After 3 consecutive
+                    // failures of the same error code, stop and tell the
+                    // user what failed. Normal pause outcomes (NO_MATCH /
+                    // SPEECH_TIMEOUT / BUSY) while waiting for speech are
+                    // not failures and do not count.
+                    val pauseOutcome = error == SpeechRecognizer.ERROR_NO_MATCH ||
+                        error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT ||
+                        error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY
+                    if (!pauseOutcome) {
+                        if (error == lastTransientErrorCode) {
+                            consecutiveTransientErrors++
+                        } else {
+                            lastTransientErrorCode = error
+                            consecutiveTransientErrors = 1
+                        }
+                        if (consecutiveTransientErrors >= MAX_CONSECUTIVE_ERRORS) {
+                            showToast(mapSpeechError(error))
+                            if (accumulatedSegments.isNotEmpty() || lastPartial.isNotBlank()) {
+                                // Keep the sentence already recognized.
+                                finalizeAfterSilenceGrace()
+                            } else {
+                                collapseAndCancel(showToastMessage = null)
+                            }
+                            return
+                        }
+                    }
                     // v0.5.6: any transient error (silence timeout, no
                     // match, busy, client, network...) BEFORE the current
                     // deadline only restarts listening. The old restart
@@ -962,9 +1131,7 @@ class OverlayService : Service() {
                     if (accumulatedSegments.isNotEmpty() || lastPartial.isNotBlank()) {
                         finalizeAfterSilenceGrace()
                     } else if (initialListenArmed) {
-                        collapseAndCancel(
-                            showToastMessage = "30초 동안 음성이 없어 닫았어요. 다시 눌러 주세요."
-                        )
+                        collapseAndCancel(showToastMessage = noSpeechCloseMessage())
                     } else {
                         finalizeAfterSilenceGrace()
                     }
@@ -974,6 +1141,10 @@ class OverlayService : Service() {
                 private fun onResultsMain(results: Bundle?) {
                     recognizerActive = false
                     if (currentState != OverlayState.LISTENING) return
+                    // v0.5.10: a result arrived -> the recognizer is working;
+                    // reset the consecutive-failure counter.
+                    consecutiveTransientErrors = 0
+                    lastTransientErrorCode = -1
                     armInactivityWatchdog()
                     val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                     val segment = matches?.firstOrNull()?.trim().orEmpty()
@@ -1034,6 +1205,10 @@ class OverlayService : Service() {
                         ?.trim()
                         .orEmpty()
                     if (partial.isNotBlank() && currentState == OverlayState.LISTENING) {
+                        // v0.5.10: real speech/partial arrived -> reset the
+                        // consecutive-failure counter.
+                        consecutiveTransientErrors = 0
+                        lastTransientErrorCode = -1
                         lastVoiceActivityMs = System.currentTimeMillis()
                         if (partial != lastPartial) {
                             lastPartial = partial
@@ -1082,6 +1257,9 @@ class OverlayService : Service() {
         speechStarted = false
         lastSpeechActivityMs = 0L
         lastVoiceActivityMs = 0L
+        lastRmsActivityMs = 0L
+        consecutiveTransientErrors = 0
+        lastTransientErrorCode = -1
         emptyContinuationRestarts = 0
         totalRestartsThisSession = 0
         recognizerActive = false
@@ -1463,9 +1641,13 @@ class OverlayService : Service() {
         itemHeightPx: Int
     ): FrameLayout {
         val app = resolved.app
-        val item = FrameLayout(this).apply {
-            setOnClickListener { onTargetAppTapped(app) }
-        }
+        // v0.5.10: the item box is 160dp wide (icon + side label gap) and
+        // neighboring items overlap on the 7-icon arc, so the box itself
+        // must NOT be clickable: an empty-space tap used to land on a
+        // neighbor's box and send to the wrong app at once. Only the 46dp
+        // icon circle (iconHolder) and the name label (set in
+        // showExpandedFan) are tap targets now.
+        val item = FrameLayout(this)
 
         // Designated app icon first: installed app's real icon rendered via
         // AppIconRenderer — the SAME launcher scale + rounded mask as the
@@ -1490,6 +1672,8 @@ class OverlayService : Service() {
                 sizePx = iconCirclePx
             )
             if (appIconBitmap == null) setPadding(dp(4), dp(4), dp(4), dp(4))
+            setOnClickListener { onTargetAppTapped(app) }
+            contentDescription = app.displayName
         }
 
         if (appIconBitmap != null) {
@@ -1661,6 +1845,8 @@ class OverlayService : Service() {
             currentState = OverlayState.LISTENING
         }
         emptyContinuationRestarts = 0
+        consecutiveTransientErrors = 0
+        lastTransientErrorCode = -1
         if (accumulatedSegments.isEmpty() && lastPartial.isBlank()) {
             inContinuation = false
             armInitialListenWindow()
@@ -1710,7 +1896,9 @@ class OverlayService : Service() {
                 return
             }
             disarmSilenceGrace()
-            collapseAndCancel(showToastMessage = "인식된 문장이 없습니다.")
+            // v0.5.10: this blank path is only reached when the 120s session
+            // cap has passed (the 30s window is re-armed above otherwise).
+            collapseAndCancel(showToastMessage = SESSION_CAP_TOAST)
             return
         }
         disarmSilenceGrace()
@@ -1888,7 +2076,7 @@ class OverlayService : Service() {
     private fun copyToClipboard(text: String) {
         try {
             val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-            clipboard.setPrimaryClip(ClipData.newPlainText("Voice Overlay", text))
+            clipboard.setPrimaryClip(ClipData.newPlainText("말로 AI", text))
         } catch (_: Exception) {
             // Clipboard write errors are rare, avoid crashing the overlay service.
         }
@@ -1980,12 +2168,18 @@ class OverlayService : Service() {
 
     private fun mapSpeechError(errorCode: Int): String = when (errorCode) {
         SpeechRecognizer.ERROR_AUDIO -> "오디오 녹음 오류가 발생했습니다."
+        SpeechRecognizer.ERROR_CLIENT -> "음성 인식 클라이언트 오류가 발생했습니다."
+        SpeechRecognizer.ERROR_SERVER -> "음성 인식 서버 오류가 발생했습니다."
+        SpeechRecognizer.ERROR_SERVER_DISCONNECTED -> "음성 인식 서버와 연결이 끊어졌습니다."
         SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "마이크 권한이 부족합니다."
         SpeechRecognizer.ERROR_NETWORK,
         SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "네트워크 오류로 음성 인식에 실패했습니다."
         SpeechRecognizer.ERROR_NO_MATCH -> "음성을 인식하지 못했습니다. 다시 시도해 주세요."
         SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "음성 인식기가 사용 중입니다."
         SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "입력 시간이 초과되었습니다."
+        SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED -> "이 기기에서 한국어 음성 인식을 지원하지 않습니다."
+        SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE -> "한국어 음성 인식 언어를 사용할 수 없습니다."
+        SpeechRecognizer.ERROR_TOO_MANY_REQUESTS -> "요청이 너무 많습니다. 잠시 후 다시 시도해 주세요."
         else -> "음성 인식 오류 (코드 $errorCode)"
     }
 
@@ -2057,6 +2251,15 @@ return checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.P
         private const val MIN_SILENCE_END_MS = 3_000L
         private const val VOICE_RMS_THRESHOLD_DB = 2.0f
         private const val AWAITING_TIMEOUT_MS = 30_000L
+        // v0.5.10: same non-pause error 3 times in a row -> stop and say why.
+        private const val MAX_CONSECUTIVE_ERRORS = 3
+        private const val SESSION_CAP_TOAST = "최대 120초 동안 듣기를 마쳤어요. 다시 눌러 주세요."
+        // v0.5.10: bottom "× 종료" drag-off target.
+        private const val DISMISS_TARGET_W_DP = 132
+        private const val DISMISS_TARGET_H_DP = 64
+        private const val DISMISS_TARGET_BOTTOM_MARGIN_DP = 64
+        private const val DISMISS_TARGET_LABEL = "× 종료"
+        private const val DISMISS_TARGET_LABEL_ACTIVE = "놓으면 종료"
 
         const val ACTION_HIDE_FAB = "io.github.kjh8078.voiceoverlay.HIDE_FAB"
         const val ACTION_SHOW_FAB = "io.github.kjh8078.voiceoverlay.SHOW_FAB"
