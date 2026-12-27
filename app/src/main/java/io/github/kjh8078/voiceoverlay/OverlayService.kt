@@ -98,6 +98,13 @@ class OverlayService : Service() {
     private var inContinuation: Boolean = false
     private var graceDeadlineMs: Long = 0L
     private var emptyContinuationRestarts: Int = 0
+    // v0.5.1 anti-freeze: recognizer session bookkeeping. A hung engine
+    // (no onResults/onError) or a partial->error->restart loop used to keep
+    // the full-screen overlay up indefinitely (watchdog was 180s and kept
+    // being re-armed), so the phone looked frozen and nothing responded.
+    private var recognizerActive: Boolean = false
+    private var totalRestartsThisSession: Int = 0
+    private var sessionStartedAtMs: Long = 0L
     private val silenceGraceRunnable = Runnable { finalizeAfterSilenceGrace() }
     private val graceTickRunnable = object : Runnable {
         override fun run() {
@@ -110,9 +117,30 @@ class OverlayService : Service() {
         }
     }
     private val listeningWatchdog = Runnable {
-        if (currentState != OverlayState.IDLE) {
+        if (currentState == OverlayState.LISTENING) {
+            // No recognizer callback for INACTIVITY_TIMEOUT_MS, or the
+            // absolute session cap was hit: never leave the full-screen
+            // overlay blocking the phone. Finalize what we have, else close.
+            if (accumulatedSegments.isNotEmpty() || lastPartial.isNotBlank()) {
+                if (accumulatedSegments.isEmpty()) mergeSegment(lastPartial)
+                finalizeAfterSilenceGrace()
+            } else {
+                collapseAndCancel(showToastMessage = "음성 입력이 멈춰서 닫았어요. 다시 눌러 주세요.")
+            }
+        } else if (currentState == OverlayState.AWAITING_TARGET) {
             collapseAndCancel(showToastMessage = "음성 입력 시간이 초과되어 닫았어요.")
         }
+    }
+
+    /** Arms the no-callback watchdog, bounded by the absolute session cap. */
+    private fun armInactivityWatchdog() {
+        mainHandler.removeCallbacks(listeningWatchdog)
+        val elapsed = System.currentTimeMillis() - sessionStartedAtMs
+        val remainingCap = (SESSION_CAP_MS - elapsed).coerceAtLeast(1_000L)
+        mainHandler.postDelayed(
+            listeningWatchdog,
+            minOf(INACTIVITY_TIMEOUT_MS, remainingCap)
+        )
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -555,6 +583,7 @@ class OverlayService : Service() {
             setRecognitionListener(object : RecognitionListener {
                 override fun onReadyForSpeech(params: Bundle?) {
                     if (currentState == OverlayState.LISTENING) {
+                        armInactivityWatchdog()
                         fanStatusTitle?.text = "듣고 있어요"
                     }
                 }
@@ -576,7 +605,9 @@ class OverlayService : Service() {
                 }
 
                 override fun onError(error: Int) {
+                    recognizerActive = false
                     if (currentState != OverlayState.LISTENING) return
+                    armInactivityWatchdog()
                     // Silence before the FIRST segment also gets the grace
                     // window: restart listening until the deadline instead
                     // of cancelling on the first timeout.
@@ -628,7 +659,9 @@ class OverlayService : Service() {
                 }
 
                 override fun onResults(results: Bundle?) {
+                    recognizerActive = false
                     if (currentState != OverlayState.LISTENING) return
+                    armInactivityWatchdog()
                     val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                     val segment = matches?.firstOrNull()?.trim().orEmpty()
                     mergeSegment(segment)
@@ -653,8 +686,7 @@ class OverlayService : Service() {
                     fanTranscriptText?.text = "\u201C$joined\u201D"
                     fanTargetHintText?.text = "다 말했으면 '완료', 더 말하려면 그냥 이어서 말씀하세요. '이어 말하기'를 누르면 대기 시간이 늘어납니다."
                     armSilenceGrace()
-                    mainHandler.removeCallbacks(listeningWatchdog)
-                    mainHandler.postDelayed(listeningWatchdog, LISTENING_TIMEOUT_MS)
+                    armInactivityWatchdog()
                     // Restart recognizer shortly to catch a continuation.
                     mainHandler.postDelayed({
                         if (currentState == OverlayState.LISTENING && inContinuation && !isCollapsing) {
@@ -665,6 +697,7 @@ class OverlayService : Service() {
 
                 override fun onPartialResults(partialResults: Bundle?) {
                     if (currentState != OverlayState.LISTENING) return
+                    armInactivityWatchdog()
                     val partial = partialResults
                         ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                         ?.firstOrNull()
@@ -713,6 +746,9 @@ class OverlayService : Service() {
         lastPartial = ""
         inContinuation = false
         emptyContinuationRestarts = 0
+        totalRestartsThisSession = 0
+        recognizerActive = false
+        sessionStartedAtMs = System.currentTimeMillis()
         disarmSilenceGrace()
         currentState = OverlayState.LISTENING
         if (continuationEnabled()) {
@@ -911,10 +947,17 @@ class OverlayService : Service() {
                 setColor(Color.WHITE)
             }
             setOnClickListener {
+                // Escape hatch: 완료 must always do something visible.
+                // Use the latest partial if no final segment arrived yet;
+                // with nothing at all, close instead of trapping the user
+                // behind the full-screen overlay with only a toast.
+                if (accumulatedSegments.isEmpty() && lastPartial.isNotBlank()) {
+                    mergeSegment(lastPartial)
+                }
                 if (accumulatedSegments.isNotEmpty() || !pendingTranscript.isNullOrBlank()) {
                     finalizeAfterSilenceGrace()
                 } else {
-                    showToast("아직 인식된 문장이 없어요.")
+                    collapseAndCancel(showToastMessage = "인식된 문장이 없어 닫았어요.")
                 }
             }
         }
@@ -1086,6 +1129,16 @@ class OverlayService : Service() {
     private fun startListening() = startListeningInternal()
 
     private fun startListeningInternal() {
+        if (currentState != OverlayState.LISTENING || isCollapsing) return
+        if (recognizerActive) return // double-start -> BUSY error loops
+        if (System.currentTimeMillis() - sessionStartedAtMs > SESSION_CAP_MS) {
+            listeningWatchdog.run()
+            return
+        }
+        if (++totalRestartsThisSession > MAX_TOTAL_RESTARTS) {
+            listeningWatchdog.run()
+            return
+        }
         val recognizer = speechRecognizer ?: run {
             initSpeechRecognizer()
             speechRecognizer
@@ -1111,14 +1164,16 @@ class OverlayService : Service() {
             val graceMs = if (continuationEnabled()) continuationGraceMs() else 1_500L
             putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, graceMs)
             putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, graceMs)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 60000L)
+            // v0.5.1: do NOT force a 60s minimum session; some engines then
+            // never endpoint and deliver no results/error, hanging the overlay.
         }
 
         try {
+            recognizerActive = true
             recognizer.startListening(intent)
-            mainHandler.removeCallbacks(listeningWatchdog)
-            mainHandler.postDelayed(listeningWatchdog, LISTENING_TIMEOUT_MS)
+            armInactivityWatchdog()
         } catch (_: Exception) {
+            recognizerActive = false
             if (accumulatedSegments.isNotEmpty()) {
                 finalizeAfterSilenceGrace()
             } else {
@@ -1136,15 +1191,17 @@ class OverlayService : Service() {
         inContinuation = true
         emptyContinuationRestarts = 0
         armSilenceGrace()
-        mainHandler.removeCallbacks(listeningWatchdog)
-        mainHandler.postDelayed(listeningWatchdog, LISTENING_TIMEOUT_MS)
+        armInactivityWatchdog()
         fanStatusTitle?.text = "계속 말씀하시면 이어서 들어요"
         fanTargetHintText?.text = "이어서 말씀하세요. 다 말했으면 '완료'를 누르세요."
-        // Reopen the recognizer so speech right after the tap is caught.
-        try { speechRecognizer?.stopListening() } catch (_: Exception) { }
-        mainHandler.postDelayed({
-            if (currentState == OverlayState.LISTENING && !isCollapsing) startListeningInternal()
-        }, RESTART_DELAY_MS)
+        // v0.5.1: do not stopListening() here; that fired async results/error
+        // callbacks that raced the restart and could loop. Only start a new
+        // session if the recognizer is actually idle.
+        if (!recognizerActive) {
+            mainHandler.postDelayed({
+                if (currentState == OverlayState.LISTENING && !isCollapsing) startListeningInternal()
+            }, RESTART_DELAY_MS)
+        }
     }
 
     /** Silence grace expired (or user tapped 완료): finalize accumulated text. */
@@ -1159,6 +1216,7 @@ class OverlayService : Service() {
         }
         pendingTranscript = joined
         inContinuation = false
+        recognizerActive = false
         // Stop recognizer quietly; state moves on below.
         try { speechRecognizer?.stopListening() } catch (_: Exception) { }
         val chosen = selectedTargetApp
@@ -1360,6 +1418,7 @@ class OverlayService : Service() {
         currentState = OverlayState.IDLE
         selectedTargetApp = null
         pendingTranscript = null
+        recognizerActive = false
         removeFanOverlay()
 
         val recognizer = speechRecognizer
@@ -1477,7 +1536,10 @@ return checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.P
         private const val COLOR_IDLE = "#0F766E"
         private const val COLOR_LISTENING = "#C81E1E"
         private const val LONG_PRESS_MS = 550L
-        private const val LISTENING_TIMEOUT_MS = 180_000L
+        // v0.5.1 anti-freeze bounds (was a single re-armable 180s watchdog).
+        private const val INACTIVITY_TIMEOUT_MS = 15_000L
+        private const val SESSION_CAP_MS = 120_000L
+        private const val MAX_TOTAL_RESTARTS = 24
         private const val MAX_EMPTY_RESTARTS = 8
         private const val RESTART_DELAY_MS = 250L
         private const val AWAITING_TIMEOUT_MS = 60_000L
