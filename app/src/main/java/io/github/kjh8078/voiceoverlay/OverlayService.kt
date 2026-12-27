@@ -95,6 +95,14 @@ class OverlayService : Service() {
     // windows (v0.5.2) + watchdog, with every recognizer call try/caught
     // so a recognizer failure can never take the button down.
     private var recognizerGeneration: Int = 0
+    // v0.5.4 (N11): guards the deferred recognizer reset in
+    // collapseAndCancel so it never runs after onDestroy.
+    private var serviceDestroyed: Boolean = false
+    private var pendingRecognizerReset: Runnable? = null
+    // v0.5.4 (N8): last known display size; configuration changes that do
+    // not actually resize the screen must not collapse an open fan.
+    private var lastScreenW: Int = 0
+    private var lastScreenH: Int = 0
     private var fanStatusTitle: TextView? = null
     private var fanTranscriptText: TextView? = null
     private var fanTargetHintText: TextView? = null
@@ -112,6 +120,22 @@ class OverlayService : Service() {
     private var lastPartial: String = ""
     private var inContinuation: Boolean = false
     private var graceDeadlineMs: Long = 0L
+    // v0.5.5: first-speech window is separate from the post-segment
+    // continuation grace. It used to share the 5s grace, so "듣고 있어요"
+    // closed before the user even started speaking.
+    private var initialListenArmed: Boolean = false
+    // v0.5.6: speech activity tracking. Beginning/partial used to disarm
+    // the 30s window AND the countdown, then a fast engine endpoint
+    // (empty result / silence error) closed listening in 2-3s.
+    private var speechStarted: Boolean = false
+    private var lastSpeechActivityMs: Long = 0L
+    // v0.5.7: actual voice activity from onRmsChanged. v0.5.6 anchored
+    // the silence deadline only to beginning/partial-CHANGE, and ignored
+    // RMS entirely, so speaking continuously while partials stopped
+    // changing (or an engine endpoint at a slight pause followed by a
+    // restart with no new partial) let the deadline expire mid-sentence.
+    private var lastVoiceActivityMs: Long = 0L
+    private var lastWatchdogArmMs: Long = 0L
     private var emptyContinuationRestarts: Int = 0
     // v0.5.1 anti-freeze: recognizer session bookkeeping. A hung engine
     // (no onResults/onError) or a partial->error->restart loop used to keep
@@ -120,19 +144,153 @@ class OverlayService : Service() {
     private var recognizerActive: Boolean = false
     private var totalRestartsThisSession: Int = 0
     private var sessionStartedAtMs: Long = 0L
-    private val silenceGraceRunnable = Runnable { finalizeAfterSilenceGrace() }
-    private val graceTickRunnable = object : Runnable {
-        override fun run() {
-            if (currentState != OverlayState.LISTENING || !inContinuation || accumulatedSegments.isEmpty()) return
-            val remainMs = graceDeadlineMs - System.currentTimeMillis()
-            if (remainMs <= 0) return
-            val remainSec = ((remainMs + 999) / 1000).toInt()
-            fanStatusTitle?.text = "계속 말씀하시면 이어서 들어요 (${remainSec}초)"
-            mainHandler.postDelayed(this, 500L)
+    // v0.5.7: firing does NOT finalize blindly. If voice activity (RMS /
+    // partial) happened after this was armed, push the deadline out to a
+    // full silence window from the last voice and re-check then. Only a
+    // truly silent window finalizes.
+    private val silenceGraceRunnable: Runnable = Runnable {
+        if (currentState == OverlayState.LISTENING && !isCollapsing &&
+            System.currentTimeMillis() - sessionStartedAtMs < SESSION_CAP_MS
+        ) {
+            val silentForMs = System.currentTimeMillis() - lastVoiceActivityMs
+            val window = silenceEndMs()
+            if (lastVoiceActivityMs > 0L && silentForMs < window) {
+                graceDeadlineMs = lastVoiceActivityMs + window
+                mainHandler.postDelayed(
+                    silenceGraceRunnable,
+                    (graceDeadlineMs - System.currentTimeMillis()).coerceAtLeast(250L)
+                )
+                ensureCountdownTick()
+                refreshListeningTitle()
+            } else {
+                finalizeAfterSilenceGrace()
+            }
+        } else {
+            finalizeAfterSilenceGrace()
         }
     }
-    private val listeningWatchdog = Runnable {
-        if (currentState == OverlayState.LISTENING) {
+    private val initialListenTimeoutRunnable: Runnable = Runnable {
+        if (currentState == OverlayState.LISTENING && initialListenArmed &&
+            lastVoiceActivityMs > 0L &&
+            System.currentTimeMillis() - lastVoiceActivityMs < MIN_SILENCE_END_MS &&
+            System.currentTimeMillis() - sessionStartedAtMs < SESSION_CAP_MS
+        ) {
+            // Voice is arriving but no words yet: do not close at 30s.
+            graceDeadlineMs = System.currentTimeMillis() + MIN_SILENCE_END_MS
+            mainHandler.postDelayed(initialListenTimeoutRunnable, MIN_SILENCE_END_MS)
+            ensureCountdownTick()
+            refreshListeningTitle()
+        } else if (currentState == OverlayState.LISTENING && initialListenArmed) {
+            initialListenArmed = false
+            if (accumulatedSegments.isEmpty() && lastPartial.isNotBlank()) {
+                mergeSegment(lastPartial)
+                finalizeAfterSilenceGrace()
+            } else if (accumulatedSegments.isEmpty()) {
+                collapseAndCancel(showToastMessage = "30초 동안 음성이 없어 닫았어요. 다시 눌러 주세요.")
+            }
+        }
+    }
+    private val graceTickRunnable = object : Runnable {
+        override fun run() {
+            // v0.5.7: never let the tick chain die mid-session (it used to
+            // return without reposting on any non-LISTENING moment, which
+            // froze/killed the countdown). Only IDLE stops it.
+            if (currentState == OverlayState.IDLE) return
+            if (currentState == OverlayState.LISTENING && graceDeadlineMs <= 0L && !isCollapsing) {
+                // Self-heal: a listening session must always have a
+                // deadline so the countdown number never disappears.
+                if (accumulatedSegments.isEmpty() && lastPartial.isBlank()) {
+                    armInitialListenWindow()
+                } else {
+                    armSilenceGrace()
+                }
+            }
+            refreshListeningTitle()
+            mainHandler.postDelayed(this, 250L)
+        }
+    }
+
+    /** Countdown is part of the title for the whole listening session;
+     *  callbacks must call this instead of overwriting the title, which
+     *  is what made the countdown disappear (v0.5.6). */
+    private fun refreshListeningTitle() {
+        if (currentState != OverlayState.LISTENING) return
+        // v0.5.7: effective deadline also reflects recent voice activity,
+        // and the number is ALWAYS shown while listening. The old
+        // remainMs<=0 branch dropped the number ("듣고 있어요" only),
+        // which is exactly the disappearing countdown the user saw.
+        val effectiveDeadlineMs = effectiveDeadlineMs()
+        val remainSec = ((effectiveDeadlineMs - System.currentTimeMillis() + 999) / 1000)
+            .toInt().coerceAtLeast(1)
+        fanStatusTitle?.text =
+            if (accumulatedSegments.isEmpty() && lastPartial.isBlank()) {
+                "듣고 있어요 (${remainSec}초)"
+            } else {
+                "계속 말씀하시면 이어서 들어요 (${remainSec}초)"
+            }
+    }
+
+    /** Deadline including recent voice activity (v0.5.7). Error/empty
+     *  restart checks must use this, not the raw armed deadline, or an
+     *  engine error arriving just after the armed deadline while the
+     *  user was still speaking finalizes mid-sentence. */
+    private fun effectiveDeadlineMs(): Long {
+        val voiceDeadlineMs = if (lastVoiceActivityMs > 0L) {
+            lastVoiceActivityMs + silenceEndMs()
+        } else 0L
+        return maxOf(graceDeadlineMs, voiceDeadlineMs)
+    }
+
+    private fun ensureCountdownTick() {
+        mainHandler.removeCallbacks(graceTickRunnable)
+        mainHandler.post(graceTickRunnable)
+    }
+
+    /** Silence after speech must last at least 2-3s before ending;
+     *  the user setting (default 8s) wins when it is longer. */
+    private fun silenceEndMs(): Long =
+        if (continuationEnabled()) maxOf(continuationGraceMs(), MIN_SILENCE_END_MS)
+        else MIN_SILENCE_END_MS
+
+    /**
+     * Speech activity (beginning / changed partial / end-of-speech with
+     * text): move the deadline out to a full silence window from NOW
+     * instead of disarming the countdown. Engine endpoints/errors before
+     * this deadline only restart listening; they never finalize/close.
+     */
+    private fun noteSpeechActivity(firstWordsWindow: Boolean = false) {
+        speechStarted = true
+        lastSpeechActivityMs = System.currentTimeMillis()
+        lastVoiceActivityMs = lastSpeechActivityMs
+        initialListenArmed = false
+        mainHandler.removeCallbacks(initialListenTimeoutRunnable)
+        val window = if (firstWordsWindow) maxOf(silenceEndMs(), 8_000L) else silenceEndMs()
+        graceDeadlineMs = lastSpeechActivityMs + window
+        mainHandler.removeCallbacks(silenceGraceRunnable)
+        mainHandler.postDelayed(silenceGraceRunnable, window)
+        ensureCountdownTick()
+        refreshListeningTitle()
+    }
+
+    private val listeningWatchdog: Runnable = Runnable {
+        if (currentState == OverlayState.LISTENING &&
+            lastVoiceActivityMs > 0L &&
+            System.currentTimeMillis() - lastVoiceActivityMs < silenceEndMs() &&
+            System.currentTimeMillis() - sessionStartedAtMs < SESSION_CAP_MS
+        ) {
+            // v0.5.7: voice is still arriving (RMS) even if the engine
+            // sent no partial/result: that is not a hung engine.
+            armInactivityWatchdog()
+        } else if (currentState == OverlayState.LISTENING && initialListenArmed &&
+            System.currentTimeMillis() < graceDeadlineMs
+        ) {
+            // Still inside the 30s start window: the initial timeout
+            // runnable is the bound here, not the inactivity watchdog.
+            mainHandler.postDelayed(
+                listeningWatchdog,
+                (graceDeadlineMs - System.currentTimeMillis() + 500L).coerceAtLeast(500L)
+            )
+        } else if (currentState == OverlayState.LISTENING) {
             // No recognizer callback for INACTIVITY_TIMEOUT_MS, or the
             // absolute session cap was hit: never leave the full-screen
             // overlay blocking the phone. Finalize what we have, else close.
@@ -143,12 +301,23 @@ class OverlayService : Service() {
                 collapseAndCancel(showToastMessage = "음성 입력이 멈춰서 닫았어요. 다시 눌러 주세요.")
             }
         } else if (currentState == OverlayState.AWAITING_TARGET) {
-            collapseAndCancel(showToastMessage = "음성 입력 시간이 초과되어 닫았어요.")
+            // v0.5.4 (N5): never drop a dictated sentence on timeout.
+            // Copy it to the clipboard first so the user can still paste.
+            val text = pendingTranscript?.trim()
+                ?.ifBlank { null }
+                ?: accumulatedSegments.joinToString(" ").trim()
+            if (text.isNotBlank()) copyToClipboard(text)
+            collapseAndCancel(
+                showToastMessage = if (text.isNotBlank())
+                    "문장을 클립보드에 복사했어요. 붙여넣어 사용하세요."
+                else "음성 입력 시간이 초과되어 닫았어요."
+            )
         }
     }
 
     /** Arms the no-callback watchdog, bounded by the absolute session cap. */
     private fun armInactivityWatchdog() {
+        lastWatchdogArmMs = System.currentTimeMillis()
         mainHandler.removeCallbacks(listeningWatchdog)
         val elapsed = System.currentTimeMillis() - sessionStartedAtMs
         val remainingCap = (SESSION_CAP_MS - elapsed).coerceAtLeast(1_000L)
@@ -160,11 +329,45 @@ class OverlayService : Service() {
 
     private val mainHandler = Handler(Looper.getMainLooper())
 
+    // v0.5.4 (N4): every WindowManager call goes through these helpers.
+    // Permission revocation, detach races, or display transitions can
+    // throw BadToken/IllegalArgument here and used to crash the service.
+    private fun safeAddView(view: View, params: WindowManager.LayoutParams): Boolean =
+        try {
+            windowManager.addView(view, params)
+            true
+        } catch (_: Exception) {
+            showToast("화면에 표시하지 못했어요. '다른 앱 위에 표시' 권한을 확인해 주세요.")
+            stopSelf()
+            false
+        }
+
+    private fun safeUpdateView(view: View, params: WindowManager.LayoutParams): Boolean =
+        try {
+            windowManager.updateViewLayout(view, params)
+            true
+        } catch (_: Exception) {
+            false // detached/revoked: next ensureFabAttached() self-heals
+        }
+
+    private fun safeRemoveView(view: View?): Boolean {
+        if (view == null || !view.isAttachedToWindow) return false
+        return try {
+            windowManager.removeView(view)
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
         windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        val (initialW, initialH) = getScreenSizePx()
+        lastScreenW = initialW
+        lastScreenH = initialH
         createNotificationChannel()
         fabHidden = prefs().getBoolean(VoiceOverlayPrefs.KEY_FAB_HIDDEN, false)
         val receiver = object : BroadcastReceiver() {
@@ -203,19 +406,49 @@ class OverlayService : Service() {
             VoiceOverlayPrefs.MAX_CONTINUATION_GRACE_MS
         ).toLong()
 
-    /** (Re)starts the silence-grace countdown + on-card countdown display. */
+    /** (Re)starts the post-segment silence-grace countdown. */
     private fun armSilenceGrace() {
-        val grace = continuationGraceMs()
+        initialListenArmed = false
+        mainHandler.removeCallbacks(initialListenTimeoutRunnable)
+        val grace = silenceEndMs()
         graceDeadlineMs = System.currentTimeMillis() + grace
         mainHandler.removeCallbacks(silenceGraceRunnable)
         mainHandler.postDelayed(silenceGraceRunnable, grace)
-        mainHandler.removeCallbacks(graceTickRunnable)
-        mainHandler.post(graceTickRunnable)
+        ensureCountdownTick()
+        refreshListeningTitle()
+    }
+
+    /**
+     * v0.5.5: give the user a full 30s to START speaking after tapping.
+     * Silence errors during this window restart the recognizer without
+     * shortening it (the old code armed the 5s continuation grace at tap
+     * time, so listening ended in under 5s). Speech beginning or a
+     * partial result disarms this window; the inactivity watchdog and
+     * 완료/닫기/취소 still bound a hung engine.
+     */
+    private fun armInitialListenWindow() {
+        initialListenArmed = true
+        graceDeadlineMs = System.currentTimeMillis() + INITIAL_LISTEN_WINDOW_MS
+        mainHandler.removeCallbacks(silenceGraceRunnable)
+        mainHandler.removeCallbacks(initialListenTimeoutRunnable)
+        mainHandler.postDelayed(initialListenTimeoutRunnable, INITIAL_LISTEN_WINDOW_MS)
+        ensureCountdownTick()
+        refreshListeningTitle()
+    }
+
+    private fun disarmInitialListenWindow() {
+        if (!initialListenArmed) return
+        initialListenArmed = false
+        graceDeadlineMs = 0L
+        mainHandler.removeCallbacks(initialListenTimeoutRunnable)
+        // v0.5.6: do not remove the countdown tick here.
     }
 
     private fun disarmSilenceGrace() {
+        initialListenArmed = false
         graceDeadlineMs = 0L
         mainHandler.removeCallbacks(silenceGraceRunnable)
+        mainHandler.removeCallbacks(initialListenTimeoutRunnable)
         mainHandler.removeCallbacks(graceTickRunnable)
     }
 
@@ -285,25 +518,29 @@ class OverlayService : Service() {
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         // Foldable fold/unfold and rotation change the display size under
-        // already-attached overlay windows.
-        if (currentState != OverlayState.IDLE || fanOverlayRoot != null) {
+        // already-attached overlay windows. v0.5.4 (N8): only collapse the
+        // fan when the size ACTUALLY changed; font-scale/locale changes
+        // also deliver onConfigurationChanged and must not kill a session.
+        val (screenW, screenH) = getScreenSizePx()
+        val sizeChanged = screenW != lastScreenW || screenH != lastScreenH
+        lastScreenW = screenW
+        lastScreenH = screenH
+        if (sizeChanged && (currentState != OverlayState.IDLE || fanOverlayRoot != null)) {
             collapseAndCancel(showToastMessage = null)
         }
-        val (screenW, screenH) = getScreenSizePx()
         val fabSizePx = dp(FAB_SIZE_DP)
         val edgeMarginPx = dp(EDGE_MARGIN_DP)
         fabParams?.let { params ->
             params.x = params.x.coerceIn(0, (screenW - fabSizePx).coerceAtLeast(0))
             params.y = params.y.coerceIn(dp(40), (screenH - fabSizePx - dp(40)).coerceAtLeast(dp(40)))
             fabButton?.let { button ->
-                try {
-                    windowManager.updateViewLayout(button, params)
+                if (safeUpdateView(button, params)) {
                     snapButtonToNearestEdge(button, params, fabSizePx, edgeMarginPx)
-                } catch (_: Exception) { }
+                }
             }
         }
         if (fabHidden) {
-            edgeTab?.let { if (it.isAttachedToWindow) try { windowManager.removeView(it) } catch (_: Exception) { } }
+            safeRemoveView(edgeTab)
             edgeTab = null
             edgeTabParams = null
             showEdgeTab()
@@ -312,6 +549,9 @@ class OverlayService : Service() {
     }
 
     override fun onDestroy() {
+        serviceDestroyed = true
+        pendingRecognizerReset?.let { mainHandler.removeCallbacks(it) }
+        pendingRecognizerReset = null
         mainHandler.removeCallbacks(listeningWatchdog)
         disarmSilenceGrace()
         currentState = OverlayState.IDLE
@@ -326,16 +566,9 @@ class OverlayService : Service() {
         }
         opacityReceiver = null
         removeFanOverlay()
-        edgeTab?.let { view ->
-            if (view.isAttachedToWindow) windowManager.removeView(view)
-        }
+        safeRemoveView(edgeTab)
         edgeTab = null
-
-        fabButton?.let { view ->
-            if (view.isAttachedToWindow) {
-                windowManager.removeView(view)
-            }
-        }
+        safeRemoveView(fabButton)
         fabButton = null
         super.onDestroy()
     }
@@ -407,14 +640,15 @@ class OverlayService : Service() {
             text = "말로"
             contentDescription = "음성 입력 및 AI 앱 부채꼴 열기"
             gravity = Gravity.CENTER
-            setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            setTextColor(Color.parseColor("#FDE047"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
             setTypeface(typeface, Typeface.BOLD)
+            setShadowLayer(dp(2).toFloat(), 0f, dp(1).toFloat(), Color.BLACK)
             width = buttonSizePx
             height = buttonSizePx
             elevation = dp(6).toFloat()
             alpha = opacityAlpha()
-            background = circleDrawable(COLOR_IDLE, strokeColorHex = "#FFFFFF", strokeDp = 2)
+            background = circleDrawable(COLOR_IDLE, strokeColorHex = "#FDE047", strokeDp = 3)
         }
 
         val params = WindowManager.LayoutParams(
@@ -466,7 +700,7 @@ class OverlayService : Service() {
                         val (curW, curH) = getScreenSizePx()
                         params.x = (initialX + dx).coerceIn(0, (curW - buttonSizePx).coerceAtLeast(0))
                         params.y = (initialY + dy).coerceIn(dp(40), (curH - buttonSizePx - dp(40)).coerceAtLeast(dp(40)))
-                        windowManager.updateViewLayout(button, params)
+                        safeUpdateView(button, params)
                     }
                     true
                 }
@@ -491,15 +725,12 @@ class OverlayService : Service() {
             }
         }
 
-        try {
-            windowManager.addView(button, params)
-        } catch (_: Exception) {
-            // e.g. overlay permission revoked between check and addView.
-            // Keep fabButton null so the next start retries instead of
-            // crashing the service (button gone for good).
+        // e.g. overlay permission revoked between check and addView.
+        // Keep fabButton null so the next start retries instead of
+        // crashing the service (button gone for good).
+        if (!safeAddView(button, params)) {
             fabButton = null
             fabParams = null
-            showToast("말로 버튼을 띄우지 못했어요. '다른 앱 위에 표시' 권한을 확인해 주세요.")
             return
         }
         fabButton = button
@@ -525,7 +756,7 @@ class OverlayService : Service() {
             val fabSizePx = dp(FAB_SIZE_DP)
             params.x = params.x.coerceIn(0, (screenW - fabSizePx).coerceAtLeast(0))
             params.y = params.y.coerceIn(dp(40), (screenH - fabSizePx - dp(40)).coerceAtLeast(dp(40)))
-            try { windowManager.updateViewLayout(existing, params) } catch (_: Exception) { }
+            safeUpdateView(existing, params)
         }
         if (!fabHidden && currentState == OverlayState.IDLE) {
             existing.visibility = View.VISIBLE
@@ -546,7 +777,7 @@ class OverlayService : Service() {
             showEdgeTab()
             if (announce) showToast("버튼을 숨겼어요. 가장자리 탭을 누르면 다시 불러옵니다.")
         } else {
-            edgeTab?.let { if (it.isAttachedToWindow) windowManager.removeView(it) }
+            safeRemoveView(edgeTab)
             edgeTab = null
             edgeTabParams = null
             if (currentState == OverlayState.IDLE) fabButton?.visibility = View.VISIBLE
@@ -568,8 +799,8 @@ class OverlayService : Service() {
             text = if (onRight) "‹" else "›"
             contentDescription = "플로팅 버튼 불러오기"
             gravity = Gravity.CENTER
-            setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+            setTextColor(Color.parseColor("#FDE047"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
             setTypeface(typeface, Typeface.BOLD)
             alpha = opacityAlpha()
             background = GradientDrawable().apply {
@@ -601,7 +832,11 @@ class OverlayService : Service() {
             x = if (onRight) (screenW - tabW).coerceAtLeast(0) else 0
             y = (params.y + fabSizePx / 2 - tabH / 2).coerceAtLeast(dp(40))
         }
-        windowManager.addView(tab, tabParams)
+        if (!safeAddView(tab, tabParams)) {
+            edgeTab = null
+            edgeTabParams = null
+            return
+        }
         edgeTab = tab
         edgeTabParams = tabParams
     }
@@ -620,7 +855,7 @@ class OverlayService : Service() {
         } else {
             edgeMarginPx
         }
-        windowManager.updateViewLayout(button, params)
+        safeUpdateView(button, params)
     }
 
     /** Creates the recognizer on the MAIN thread (API requirement).
@@ -639,25 +874,51 @@ class OverlayService : Service() {
                 private fun onReadyForSpeechMain(params: Bundle?) {
                     if (currentState == OverlayState.LISTENING) {
                         armInactivityWatchdog()
-                        fanStatusTitle?.text = "듣고 있어요"
+                        ensureCountdownTick()
+                        refreshListeningTitle()
                     }
                 }
 
                 override fun onBeginningOfSpeech() { mainHandler.post { onBeginningOfSpeechMain() } }
                 private fun onBeginningOfSpeechMain() {
                     if (currentState == OverlayState.LISTENING) {
-                        fanStatusTitle?.text = "듣고 있어요"
+                        // v0.5.6: speech started -> silence deadline from
+                        // now, countdown stays. Do NOT disarm everything:
+                        // a fast endpoint then closed listening in 2-3s.
+                        noteSpeechActivity(
+                            firstWordsWindow = accumulatedSegments.isEmpty() && lastPartial.isBlank()
+                        )
+                        armInactivityWatchdog()
                     }
                 }
 
-                override fun onRmsChanged(rmsdB: Float) = Unit
+                override fun onRmsChanged(rmsdB: Float) { mainHandler.post { onRmsChangedMain(rmsdB) } }
+                private fun onRmsChangedMain(rmsdB: Float) {
+                    if (currentState != OverlayState.LISTENING) return
+                    // v0.5.7: RMS is the real "still speaking" signal.
+                    // Silence sits near/below ~0dB on Android engines;
+                    // speech is well above. Stamp voice activity only;
+                    // the deadline checker + 250ms tick do the rest, so
+                    // frequent RMS callbacks stay cheap.
+                    if (rmsdB >= VOICE_RMS_THRESHOLD_DB) {
+                        lastVoiceActivityMs = System.currentTimeMillis()
+                        if (System.currentTimeMillis() - lastWatchdogArmMs > 5_000L) {
+                            armInactivityWatchdog()
+                        }
+                    }
+                }
 
                 override fun onBufferReceived(buffer: ByteArray?) = Unit
 
                 override fun onEndOfSpeech() { mainHandler.post { onEndOfSpeechMain() } }
                 private fun onEndOfSpeechMain() {
                     if (currentState == OverlayState.LISTENING) {
-                        fanStatusTitle?.text = "계속 말씀하셔도 돼요…"
+                        // Full silence window starts when speech ends.
+                        if (accumulatedSegments.isNotEmpty() || lastPartial.isNotBlank()) {
+                            noteSpeechActivity()
+                        } else {
+                            refreshListeningTitle()
+                        }
                     }
                 }
 
@@ -666,54 +927,47 @@ class OverlayService : Service() {
                     recognizerActive = false
                     if (currentState != OverlayState.LISTENING) return
                     armInactivityWatchdog()
-                    // Silence before the FIRST segment also gets the grace
-                    // window: restart listening until the deadline instead
-                    // of cancelling on the first timeout.
-                    if (accumulatedSegments.isEmpty() && continuationEnabled() &&
-                        (error == SpeechRecognizer.ERROR_NO_MATCH ||
-                         error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT)
-                    ) {
-                        emptyContinuationRestarts++
-                        if (emptyContinuationRestarts <= MAX_EMPTY_RESTARTS &&
-                            System.currentTimeMillis() < graceDeadlineMs
-                        ) {
-                            inContinuation = true
-                            mainHandler.postDelayed({
-                                if (currentState == OverlayState.LISTENING && inContinuation && !isCollapsing) {
-                                    startListeningInternal()
-                                }
-                            }, RESTART_DELAY_MS)
-                            return
-                        }
-                    }
-                    // Silence after a continuation segment = user finished.
-                    // Finalize what we have instead of erroring out.
-                    if (accumulatedSegments.isNotEmpty() &&
-                        (error == SpeechRecognizer.ERROR_NO_MATCH ||
-                         error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT ||
-                         error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY)
-                    ) {
-                        // v8: an empty continuation window is just a pause,
-                        // not the end. Keep waiting until the grace deadline;
-                        // only finalize early if restarts keep failing.
-                        if (!continuationEnabled()) { finalizeAfterSilenceGrace(); return }
-                        emptyContinuationRestarts++
-                        if (emptyContinuationRestarts > MAX_EMPTY_RESTARTS ||
-                            System.currentTimeMillis() >= graceDeadlineMs
-                        ) {
-                            finalizeAfterSilenceGrace()
-                            return
-                        }
-                        inContinuation = true
-                        fanStatusTitle?.text = "계속 말씀하시면 이어서 들어요"
-                        mainHandler.postDelayed({
-                            if (currentState == OverlayState.LISTENING && inContinuation && !isCollapsing) {
-                                startListeningInternal()
-                            }
-                        }, RESTART_DELAY_MS)
+                    val fatal = error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS ||
+                        error == SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED ||
+                        error == SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE
+                    if (fatal) {
+                        collapseAndCancel(showToastMessage = mapSpeechError(error))
                         return
                     }
-                    collapseAndCancel(showToastMessage = mapSpeechError(error))
+                    // v0.5.6: any transient error (silence timeout, no
+                    // match, busy, client, network...) BEFORE the current
+                    // deadline only restarts listening. The old restart
+                    // caps (20 empty / 40 total) could be exhausted well
+                    // before the advertised 30s window, cutting speech
+                    // off early; the deadline + 120s session cap are the
+                    // bounds now, with a restart delay against busy loops.
+                    val now = System.currentTimeMillis()
+                    if (graceDeadlineMs <= 0L) armInitialListenWindow()
+                    if (now < effectiveDeadlineMs() &&
+                        now - sessionStartedAtMs < SESSION_CAP_MS
+                    ) {
+                        emptyContinuationRestarts++
+                        refreshListeningTitle()
+                        val delay = if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) 700L else RESTART_DELAY_MS
+                        mainHandler.postDelayed({
+                            if (currentState == OverlayState.LISTENING && !isCollapsing &&
+                                System.currentTimeMillis() < effectiveDeadlineMs()
+                            ) {
+                                startListeningInternal()
+                            }
+                        }, delay)
+                        return
+                    }
+                    // Deadline really passed: keep any text, else close.
+                    if (accumulatedSegments.isNotEmpty() || lastPartial.isNotBlank()) {
+                        finalizeAfterSilenceGrace()
+                    } else if (initialListenArmed) {
+                        collapseAndCancel(
+                            showToastMessage = "30초 동안 음성이 없어 닫았어요. 다시 눌러 주세요."
+                        )
+                    } else {
+                        finalizeAfterSilenceGrace()
+                    }
                 }
 
                 override fun onResults(results: Bundle?) { mainHandler.post { onResultsMain(results) } }
@@ -723,13 +977,30 @@ class OverlayService : Service() {
                     armInactivityWatchdog()
                     val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                     val segment = matches?.firstOrNull()?.trim().orEmpty()
+                    if (segment.isBlank()) {
+                        // v0.5.6: empty endpoint is just a pause. Restart
+                        // until the deadline instead of closing at once.
+                        if (System.currentTimeMillis() < effectiveDeadlineMs() &&
+                            System.currentTimeMillis() - sessionStartedAtMs < SESSION_CAP_MS
+                        ) {
+                            refreshListeningTitle()
+                            mainHandler.postDelayed({
+                                if (currentState == OverlayState.LISTENING && !isCollapsing &&
+                                    System.currentTimeMillis() < effectiveDeadlineMs()
+                                ) {
+                                    startListeningInternal()
+                                }
+                            }, RESTART_DELAY_MS)
+                        } else {
+                            finalizeAfterSilenceGrace()
+                        }
+                        return
+                    }
                     mergeSegment(segment)
                     emptyContinuationRestarts = 0
                     lastPartial = ""
-                    if (accumulatedSegments.isEmpty()) {
-                        collapseAndCancel(showToastMessage = "인식된 문장이 없습니다.")
-                        return
-                    }
+                    speechStarted = true
+                    lastVoiceActivityMs = System.currentTimeMillis()
                     // v5 silence grace: do NOT finalize right away. Keep the
                     // fan open, restart listening for a continuation segment,
                     // and only finalize after SILENCE_GRACE_MS of no new speech.
@@ -741,7 +1012,6 @@ class OverlayService : Service() {
                     inContinuation = true
                     val joined = accumulatedSegments.joinToString(" ")
                     pendingTranscript = joined
-                    fanStatusTitle?.text = "계속 말씀하시면 이어서 들어요"
                     fanTranscriptText?.text = "\u201C$joined\u201D"
                     fanTargetHintText?.text = "다 말했으면 '완료', 더 말하려면 그냥 이어서 말씀하세요. '이어 말하기'를 누르면 대기 시간이 늘어납니다."
                     armSilenceGrace()
@@ -764,14 +1034,15 @@ class OverlayService : Service() {
                         ?.trim()
                         .orEmpty()
                     if (partial.isNotBlank() && currentState == OverlayState.LISTENING) {
+                        lastVoiceActivityMs = System.currentTimeMillis()
                         if (partial != lastPartial) {
                             lastPartial = partial
                             emptyContinuationRestarts = 0
-                            // User resumed speaking: push the finalize
-                            // deadline out instead of cancelling it, so a
-                            // hung recognizer still finalizes eventually.
-                            if (inContinuation) armSilenceGrace()
-                            fanStatusTitle?.text = "듣고 있어요"
+                            // Changed partial = still speaking: full
+                            // silence window from now, countdown stays.
+                            noteSpeechActivity()
+                        } else {
+                            refreshListeningTitle()
                         }
                         val prefix = accumulatedSegments.joinToString(" ")
                         fanTranscriptText?.text =
@@ -808,18 +1079,21 @@ class OverlayService : Service() {
         accumulatedSegments.clear()
         lastPartial = ""
         inContinuation = false
+        speechStarted = false
+        lastSpeechActivityMs = 0L
+        lastVoiceActivityMs = 0L
         emptyContinuationRestarts = 0
         totalRestartsThisSession = 0
         recognizerActive = false
         sessionStartedAtMs = System.currentTimeMillis()
         disarmSilenceGrace()
         currentState = OverlayState.LISTENING
-        if (continuationEnabled()) {
-            inContinuation = true
-            armSilenceGrace()
-        }
-
+        // v0.5.7: build the fan/title FIRST, then arm the countdown, so
+        // the title never sits at the hardcoded numberless text.
         showExpandedFan(selectedApps)
+        // v0.5.5: 30s to start speaking (was: 5s continuation grace armed
+        // at tap time, which finalized/closed before speech began).
+        armInitialListenWindow()
         startListening()
     }
 
@@ -830,12 +1104,17 @@ class OverlayService : Service() {
         val (screenW, screenH) = getScreenSizePx()
         val fabSizePx = dp(FAB_SIZE_DP)
         val iconCirclePx = dp(FAN_ICON_DP)
-        val itemWidthPx = dp(72)
-        val itemHeightPx = dp(70)
-        val radiusPx = dp(if (apps.size >= 7) 132 else 120).toFloat()
+        // v0.5.9: the name label sits BESIDE the icon (toward screen
+        // center), not under it. With 7 items the arc centers are only
+        // ~57dp apart, so a label under a 46dp icon was covered by the
+        // next icon (Gemini/Antigravity names unreadable). Item width
+        // covers icon + gap + longest label; height is just the icon.
+        val itemWidthPx = dp(160)
+        val itemHeightPx = dp(56)
+        val radiusPx = dp(if (apps.size >= 7) 140 else 126).toFloat()
 
         val rawAnchorX = (params.x + fabSizePx / 2f)
-            .coerceIn(itemWidthPx / 2f, (screenW - itemWidthPx / 2f).coerceAtLeast(itemWidthPx / 2f))
+            .coerceIn(dp(40).toFloat(), (screenW - dp(40)).coerceAtLeast(dp(40)).toFloat())
         val rawAnchorY = (params.y + fabSizePx / 2f)
             .coerceIn(dp(40).toFloat(), (screenH - dp(40)).coerceAtLeast(dp(40)).toFloat())
         val edgeSide = FanLayoutCalculator.determineEdgeSide(rawAnchorX, screenW.toFloat())
@@ -871,9 +1150,17 @@ class OverlayService : Service() {
         fanAppLookup.clear()
 
         // Fan window = bounding box of cancel anchor + items only.
+        // The arc point is the ICON center; the item box extends from
+        // the icon toward screen center to hold the side label.
+        val iconLeftInItemPx = if (edgeSide == EdgeSide.RIGHT) {
+            itemWidthPx - iconCirclePx
+        } else {
+            0
+        }
         val itemPositions = apps.mapIndexed { index, _ ->
             val point = fanPoints[index]
-            val leftPx = (rawAnchorX + point.offsetX - itemWidthPx / 2f).roundToInt()
+            val iconCenterX = rawAnchorX + point.offsetX
+            val leftPx = (iconCenterX - iconLeftInItemPx - iconCirclePx / 2f).roundToInt()
                 .coerceIn(dp(6), (screenW - itemWidthPx - dp(6)).coerceAtLeast(dp(6)))
             val topPx = (anchorY + point.offsetY - itemHeightPx / 2f).roundToInt()
                 .coerceIn(topSafePx, (screenH - itemHeightPx - dp(12)).coerceAtLeast(topSafePx))
@@ -897,11 +1184,12 @@ class OverlayService : Service() {
             contentDescription = "부채꼴 접기 및 음성 인식 취소"
             gravity = Gravity.CENTER
             setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
             setTypeface(typeface, Typeface.BOLD)
+            setShadowLayer(dp(2).toFloat(), 0f, dp(1).toFloat(), Color.BLACK)
             elevation = dp(8).toFloat()
             isFocusable = false
-            background = circleDrawable(COLOR_LISTENING, strokeColorHex = "#FFFFFF", strokeDp = 2)
+            background = circleDrawable(COLOR_LISTENING, strokeColorHex = "#FFFFFF", strokeDp = 3)
             setOnClickListener {
                 collapseAndCancel(showToastMessage = "음성 입력을 취소했습니다.")
             }
@@ -911,7 +1199,11 @@ class OverlayService : Service() {
             topMargin = anchorTop - fanTop
         })
 
-        // Fan-out AI app icon items
+        // Fan-out AI app icon items. Icons go in first; name labels are
+        // added afterwards as direct children of root so a label always
+        // draws ABOVE every neighboring icon (v0.5.9: labels inside the
+        // item were covered by the next item added after them).
+        val pendingLabels = mutableListOf<Triple<TextView, Int, Int>>()
         apps.forEachIndexed { index, app ->
             val resolved = TargetAppRepository.resolveEffectiveTarget(
                 packageManager,
@@ -919,13 +1211,51 @@ class OverlayService : Service() {
                 installedApps
             )
             fanAppLookup[app.id] = app
-            val itemView = buildFanAppItem(resolved, iconCirclePx)
+            val itemView = buildFanAppItem(resolved, iconCirclePx, iconLeftInItemPx, itemHeightPx)
             val (leftPx, topPx) = itemPositions[index]
             root.addView(itemView, FrameLayout.LayoutParams(itemWidthPx, itemHeightPx).apply {
                 leftMargin = leftPx - fanLeft
                 topMargin = topPx - fanTop
             })
+
+            val labelView = buildFanLabel(resolved)
+            labelView.setOnClickListener { onTargetAppTapped(app) }
+            labelView.measure(
+                View.MeasureSpec.makeMeasureSpec(dp(110), View.MeasureSpec.AT_MOST),
+                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
+            )
+            val labelWidthPx = labelView.measuredWidth
+            val labelHeightPx = labelView.measuredHeight
+            val iconLeftPx = leftPx + iconLeftInItemPx
+            val labelLeftPx = if (edgeSide == EdgeSide.RIGHT) {
+                iconLeftPx - dp(4) - labelWidthPx
+            } else {
+                iconLeftPx + iconCirclePx + dp(4)
+            }.coerceIn(dp(6), (screenW - labelWidthPx - dp(6)).coerceAtLeast(dp(6)))
+            // Nudge the end labels outward so they clear the next icon.
+            val labelNudgePx = when {
+                apps.size < 5 -> 0
+                index == 0 -> -dp(8)
+                index == apps.lastIndex -> dp(8)
+                else -> 0
+            }
+            val labelTopPx = topPx + (itemHeightPx - labelHeightPx) / 2 + labelNudgePx
+            pendingLabels.add(Triple(labelView, labelLeftPx, labelTopPx))
         }
+        for ((labelView, labelLeftPx, labelTopPx) in pendingLabels) {
+            root.addView(
+                labelView,
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.WRAP_CONTENT,
+                    FrameLayout.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    leftMargin = labelLeftPx - fanLeft
+                    topMargin = labelTopPx - fanTop
+                }
+            )
+        }
+        // Keep the cancel anchor tappable above any label.
+        closeAnchorBtn.bringToFront()
 
         val notTouchModal = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
             WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
@@ -942,7 +1272,10 @@ class OverlayService : Service() {
             x = dp(16)
             y = dp(44)
         }
-        windowManager.addView(statusCard, cardParams)
+        if (!safeAddView(statusCard, cardParams)) {
+            collapseAndCancel(showToastMessage = null)
+            return
+        }
         fanCardWindow = statusCard
 
         // Window 2: fan bounding box only; everything outside both windows
@@ -958,7 +1291,12 @@ class OverlayService : Service() {
             x = fanLeft
             y = fanTop
         }
-        windowManager.addView(root, overlayParams)
+        if (!safeAddView(root, overlayParams)) {
+            // Status card is already up; collapse removes it and restores
+            // the 말로 button instead of leaving a half-open fan.
+            collapseAndCancel(showToastMessage = null)
+            return
+        }
         fanOverlayRoot = root
 
         fabButton?.visibility = View.GONE
@@ -972,8 +1310,11 @@ class OverlayService : Service() {
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
                 cornerRadius = dp(16).toFloat()
-                setColor(Color.argb((0xF0 * opacityAlpha()).roundToInt().coerceIn(0, 255), 0x18, 0x1A, 0x1F))
-                setStroke(dp(1), Color.parseColor("#33FFFFFF"))
+                // v0.5.8: card stays near-opaque even if the button
+                // transparency is low; translucent card + light text was
+                // unreadable over bright apps (low-vision complaint).
+                setColor(Color.argb(246, 0x0B, 0x0D, 0x10))
+                setStroke(dp(2), Color.parseColor("#FDE047"))
             }
         }
 
@@ -984,8 +1325,8 @@ class OverlayService : Service() {
 
         val titleView = TextView(this).apply {
             text = "듣고 있어요"
-            setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+            setTextColor(Color.parseColor("#FDE047"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 19f)
             setTypeface(typeface, Typeface.BOLD)
             layoutParams = LinearLayout.LayoutParams(
                 0,
@@ -1000,7 +1341,8 @@ class OverlayService : Service() {
             text = "닫기"
             isAllCaps = false
             setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            setTypeface(typeface, Typeface.BOLD)
             minWidth = dp(48)
             minimumWidth = dp(48)
             minHeight = dp(44)
@@ -1012,7 +1354,8 @@ class OverlayService : Service() {
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
                 cornerRadius = dp(8).toFloat()
-                setColor(Color.parseColor("#33FFFFFF"))
+                setColor(Color.parseColor("#475569"))
+                setStroke(dp(1), Color.WHITE)
             }
             setOnClickListener {
                 collapseAndCancel(showToastMessage = null)
@@ -1022,7 +1365,7 @@ class OverlayService : Service() {
             text = "완료"
             isAllCaps = false
             setTextColor(Color.BLACK)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
             setTypeface(typeface, Typeface.BOLD)
             minWidth = dp(52)
             minimumWidth = dp(52)
@@ -1035,7 +1378,8 @@ class OverlayService : Service() {
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
                 cornerRadius = dp(8).toFloat()
-                setColor(Color.WHITE)
+                setColor(Color.parseColor("#FDE047"))
+                setStroke(dp(1), Color.BLACK)
             }
             setOnClickListener {
                 // Escape hatch: 완료 must always do something visible.
@@ -1058,17 +1402,20 @@ class OverlayService : Service() {
 
         val transcriptView = TextView(this).apply {
             text = "한국어로 말씀해 주세요 (ko-KR)..."
-            setTextColor(Color.parseColor("#E5E7EB"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16.5f)
+            setTypeface(typeface, Typeface.BOLD)
+            setLineSpacing(0f, 1.15f)
             setPadding(0, dp(6), 0, dp(4))
         }
         fanTranscriptText = transcriptView
         card.addView(transcriptView)
 
         val hintView = TextView(this).apply {
-            text = "부채꼴에서 보낼 AI 앱을 미리 선택하거나, 말한 뒤 선택할 수 있어요."
-            setTextColor(Color.parseColor("#99F6E4"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            text = "말한 뒤 AI 아이콘을 누르면 완료 없이 바로 보내요."
+            setTextColor(Color.parseColor("#67E8F9"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            setTypeface(typeface, Typeface.BOLD)
             setPadding(0, 0, 0, dp(6))
         }
         fanTargetHintText = hintView
@@ -1078,9 +1425,9 @@ class OverlayService : Service() {
             text = "이어 말하기 (대기 시간 연장)"
             isAllCaps = false
             setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
             setTypeface(typeface, Typeface.BOLD)
-            minHeight = dp(44)
+            minHeight = dp(48)
             minimumHeight = dp(44)
             isFocusable = false
             isFocusableInTouchMode = false
@@ -1088,6 +1435,7 @@ class OverlayService : Service() {
                 shape = GradientDrawable.RECTANGLE
                 cornerRadius = dp(10).toFloat()
                 setColor(Color.parseColor("#0F766E"))
+                setStroke(dp(1), Color.WHITE)
             }
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
@@ -1100,19 +1448,22 @@ class OverlayService : Service() {
 
         card.addView(TextView(this).apply {
             text = MainActivity.PRINCIPLE_NOTICE
-            setTextColor(Color.parseColor("#CBD5E1"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            setTextColor(Color.parseColor("#E2E8F0"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
             setPadding(0, dp(4), 0, 0)
         })
 
         return card
     }
 
-    private fun buildFanAppItem(resolved: ResolvedTargetApp, iconCirclePx: Int): LinearLayout {
+    private fun buildFanAppItem(
+        resolved: ResolvedTargetApp,
+        iconCirclePx: Int,
+        iconLeftInItemPx: Int,
+        itemHeightPx: Int
+    ): FrameLayout {
         val app = resolved.app
-        val item = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_HORIZONTAL
+        val item = FrameLayout(this).apply {
             setOnClickListener { onTargetAppTapped(app) }
         }
 
@@ -1127,7 +1478,10 @@ class OverlayService : Service() {
             iconCirclePx
         )
         val iconHolder = FrameLayout(this).apply {
-            layoutParams = LinearLayout.LayoutParams(iconCirclePx, iconCirclePx)
+            layoutParams = FrameLayout.LayoutParams(iconCirclePx, iconCirclePx).apply {
+                leftMargin = iconLeftInItemPx
+                topMargin = (itemHeightPx - iconCirclePx) / 2
+            }
             elevation = dp(4).toFloat()
             background = iconFrameDrawable(
                 fillColorHex = if (appIconBitmap != null) "#00000000" else app.accentColorHex,
@@ -1153,7 +1507,7 @@ class OverlayService : Service() {
                 text = app.initials
                 gravity = Gravity.CENTER
                 setTextColor(Color.WHITE)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
                 setTypeface(typeface, Typeface.BOLD)
                 layoutParams = FrameLayout.LayoutParams(
                     FrameLayout.LayoutParams.MATCH_PARENT,
@@ -1165,30 +1519,35 @@ class OverlayService : Service() {
         fanIconBadges[app.id] = iconHolder
         item.addView(iconHolder)
 
-        val labelView = TextView(this).apply {
+        return item
+    }
+
+    /**
+     * Name pill drawn beside the icon on the top layer (see
+     * showExpandedFan). Black pill + yellow bold text + white stroke
+     * (v0.5.8 visibility), max width leaves room for "Antigravity".
+     */
+    private fun buildFanLabel(resolved: ResolvedTargetApp): TextView {
+        val app = resolved.app
+        return TextView(this).apply {
             text = if (resolved.isInstalled) app.displayName else "${app.displayName}*"
-            setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            setTextColor(Color.parseColor("#FDE047"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setShadowLayer(dp(2).toFloat(), 0f, dp(1).toFloat(), Color.BLACK)
             setTypeface(typeface, Typeface.BOLD)
             maxLines = 1
+            maxWidth = dp(110)
             ellipsize = TextUtils.TruncateAt.END
             gravity = Gravity.CENTER
-            setPadding(dp(5), dp(1), dp(5), dp(1))
+            elevation = dp(10).toFloat()
+            setPadding(dp(7), dp(2), dp(7), dp(2))
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
                 cornerRadius = dp(6).toFloat()
-                setColor(Color.parseColor("#CC14161A"))
-            }
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
-                topMargin = dp(3)
+                setColor(Color.parseColor("#F2000000"))
+                setStroke(dp(1), Color.WHITE)
             }
         }
-        item.addView(labelView)
-
-        return item
     }
 
     private fun onTargetAppTapped(app: TargetApp) {
@@ -1198,9 +1557,25 @@ class OverlayService : Service() {
         val readyTranscript = pendingTranscript
         if (currentState == OverlayState.AWAITING_TARGET && !readyTranscript.isNullOrBlank()) {
             finalizeAndLaunch(readyTranscript, app)
-        } else {
-            fanTargetHintText?.text = "선택된 앱: ${app.displayName} (음성 인식이 끝나면 복사 후 열어요)"
+            return
         }
+        // v0.5.8: AI icon tap outranks the 완료 button. While listening,
+        // tapping an icon finalizes immediately with whatever has been
+        // recognized so far (final segments + latest partial) and sends
+        // it to that app; the user no longer has to tap 완료 first and
+        // then the icon. Only with nothing recognized yet does the tap
+        // stay a pre-selection (sending empty text would lose the turn).
+        if (currentState == OverlayState.LISTENING) {
+            if (lastPartial.isNotBlank()) {
+                mergeSegment(lastPartial)
+                lastPartial = ""
+            }
+            if (accumulatedSegments.isNotEmpty()) {
+                finalizeAfterSilenceGrace()
+                return
+            }
+        }
+        fanTargetHintText?.text = "선택된 앱: ${app.displayName} (말한 뒤 아이콘을 다시 누르면 바로 보내요)"
     }
 
     private fun updateFanSelectionHighlight(selectedId: String) {
@@ -1247,7 +1622,7 @@ class OverlayService : Service() {
             // v5: ask recognizer to tolerate longer pauses before ending.
             // (Honored by some engines, ignored by others — the segment
             // accumulation + silence grace above is the real safeguard.)
-            val graceMs = if (continuationEnabled()) continuationGraceMs() else 1_500L
+            val graceMs = if (continuationEnabled()) maxOf(continuationGraceMs(), 8_000L) else 8_000L
             putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, graceMs)
             putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, graceMs)
             // v0.5.1: do NOT force a 60s minimum session; some engines then
@@ -1285,11 +1660,16 @@ class OverlayService : Service() {
         if (currentState == OverlayState.AWAITING_TARGET) {
             currentState = OverlayState.LISTENING
         }
-        inContinuation = true
         emptyContinuationRestarts = 0
-        armSilenceGrace()
+        if (accumulatedSegments.isEmpty() && lastPartial.isBlank()) {
+            inContinuation = false
+            armInitialListenWindow()
+        } else {
+            inContinuation = true
+            armSilenceGrace()
+        }
         armInactivityWatchdog()
-        fanStatusTitle?.text = "계속 말씀하시면 이어서 들어요"
+        refreshListeningTitle()
         fanTargetHintText?.text = "이어서 말씀하세요. 다 말했으면 '완료'를 누르세요."
         // v0.5.1: do not stopListening() here; that fired async results/error
         // callbacks that raced the restart and could loop. Only start a new
@@ -1304,13 +1684,36 @@ class OverlayService : Service() {
     /** Silence grace expired (or user tapped 완료): finalize accumulated text. */
     private fun finalizeAfterSilenceGrace() {
         if (currentState == OverlayState.IDLE || isCollapsing) return
-        disarmSilenceGrace()
+        if (accumulatedSegments.isEmpty() && lastPartial.isNotBlank()) {
+            mergeSegment(lastPartial)
+            lastPartial = ""
+        }
         val joined = accumulatedSegments.joinToString(" ").trim()
             .ifBlank { pendingTranscript?.trim().orEmpty() }
         if (joined.isBlank()) {
+            // Speech/noise began but no words arrived: go back to a
+            // fresh 30s first-words window (countdown visible) rather
+            // than closing; the 120s session cap still bounds this.
+            if (currentState == OverlayState.LISTENING &&
+                System.currentTimeMillis() - sessionStartedAtMs < SESSION_CAP_MS
+            ) {
+                speechStarted = false
+                inContinuation = false
+                armInitialListenWindow()
+                if (!recognizerActive) {
+                    mainHandler.postDelayed({
+                        if (currentState == OverlayState.LISTENING && !isCollapsing) {
+                            startListeningInternal()
+                        }
+                    }, RESTART_DELAY_MS)
+                }
+                return
+            }
+            disarmSilenceGrace()
             collapseAndCancel(showToastMessage = "인식된 문장이 없습니다.")
             return
         }
+        disarmSilenceGrace()
         pendingTranscript = joined
         inContinuation = false
         recognizerActive = false
@@ -1326,7 +1729,7 @@ class OverlayService : Service() {
             mainHandler.postDelayed(listeningWatchdog, AWAITING_TIMEOUT_MS)
             fanStatusTitle?.text = "보낼 AI 앱을 선택하세요"
             fanTranscriptText?.text = "\u201C$joined\u201D"
-            fanTargetHintText?.text = "아래 부채꼴에서 앱 아이콘을 누르면 복사 후 실행합니다."
+            fanTargetHintText?.text = "AI 아이콘을 누르면 복사 후 바로 실행합니다."
         }
     }
 
@@ -1520,17 +1923,25 @@ class OverlayService : Service() {
         removeFanOverlay()
 
         recognizerGeneration++
+        val generationAtCollapse = recognizerGeneration
         val recognizer = speechRecognizer
         speechRecognizer = null
         // Overlay windows are already removed above and state is IDLE, so
         // a synchronous onError from cancel() is ignored; run cancel +
         // destroy + recreate on the next main pass (main thread only).
-        mainHandler.post {
+        // v0.5.4 (N11): cancelled in onDestroy and generation-guarded, so
+        // initSpeechRecognizer() can never run on a destroyed service.
+        val reset = Runnable {
+            pendingRecognizerReset = null
             try { recognizer?.cancel() } catch (_: Exception) { }
             try { recognizer?.destroy() } catch (_: Exception) { }
-            initSpeechRecognizer()
+            if (!serviceDestroyed && recognizerGeneration == generationAtCollapse) {
+                initSpeechRecognizer()
+            }
             isCollapsing = false
         }
+        pendingRecognizerReset = reset
+        mainHandler.post(reset)
 
         if (!showToastMessage.isNullOrBlank()) {
             showToast(showToastMessage)
@@ -1538,17 +1949,9 @@ class OverlayService : Service() {
     }
 
     private fun removeFanOverlay() {
-        fanCardWindow?.let { view ->
-            if (view.isAttachedToWindow) {
-                try { windowManager.removeView(view) } catch (_: Exception) { }
-            }
-        }
+        safeRemoveView(fanCardWindow)
         fanCardWindow = null
-        fanOverlayRoot?.let { root ->
-            if (root.isAttachedToWindow) {
-                try { windowManager.removeView(root) } catch (_: Exception) { }
-            }
-        }
+        safeRemoveView(fanOverlayRoot)
         fanOverlayRoot = null
         fanStatusTitle = null
         fanTranscriptText = null
@@ -1645,11 +2048,14 @@ return checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.P
         private const val COLOR_LISTENING = "#C81E1E"
         private const val LONG_PRESS_MS = 550L
         // v0.5.1 anti-freeze bounds (was a single re-armable 180s watchdog).
-        private const val INACTIVITY_TIMEOUT_MS = 15_000L
+        private const val INACTIVITY_TIMEOUT_MS = 25_000L
+        private const val INITIAL_LISTEN_WINDOW_MS = 30_000L
         private const val SESSION_CAP_MS = 120_000L
-        private const val MAX_TOTAL_RESTARTS = 24
-        private const val MAX_EMPTY_RESTARTS = 8
-        private const val RESTART_DELAY_MS = 250L
+        private const val MAX_TOTAL_RESTARTS = 200
+        private const val MAX_EMPTY_RESTARTS = 20
+        private const val RESTART_DELAY_MS = 400L
+        private const val MIN_SILENCE_END_MS = 3_000L
+        private const val VOICE_RMS_THRESHOLD_DB = 2.0f
         private const val AWAITING_TIMEOUT_MS = 30_000L
 
         const val ACTION_HIDE_FAB = "io.github.kjh8078.voiceoverlay.HIDE_FAB"

@@ -23,7 +23,7 @@
 | `KEY_OVERLAY_OPACITY` | 오버레이 투명도 설정 |
 | `KEY_FAB_HIDDEN` | 플로팅 버튼 숨김 상태 |
 | `KEY_CONTINUATION_ENABLED` | 이어 말하기 사용 여부 |
-| `KEY_CONTINUATION_GRACE_MS` | 이어 말하기 유예 시간 |
+| `KEY_CONTINUATION_GRACE_MS (continuation_grace_ms_v2)` | 이어 말하기 유예 시간 |
 | `KEY_APPEND_MODE` | 삼성 노트 이어쓰기 토글 상태 |
 | `KEY_APPEND_BUFFER` | 이어쓰기 누적 텍스트 (인식된 문장이 쌓이는 버퍼) |
 
@@ -46,7 +46,7 @@
 | `POST_NOTIFICATIONS` (알림) | 포그라운드 서비스 실행 중임을 알리는 알림을 표시하기 위해 (Android 13 이상) |
 | `INTERNET` (인터넷) | 자동 업데이트 확인 전용. GitHub Releases 최신 버전 조회에만 사용 |
 
-- **자동 업데이트 확인과 인터넷 권한:** 앱을 열 때 하루 1회까지, GitHub 공개 API(`api.github.com/repos/kjh8078/voice-overlay/releases/latest`)에 본문 없는 HTTPS GET 요청을 보내 최신 버전 태그만 확인합니다. 음성·텍스트·개인정보는 보내지 않습니다. 모든 HTTPS 요청과 마찬가지로 접속 IP와 User-Agent(앱 버전 포함)는 GitHub에 전달됩니다. 설정 화면의 "자동 업데이트 확인"을 끄면 이 요청을 하지 않습니다. 새 버전이 있어도 자동 다운로드·설치는 하지 않고, 알림 후 사용자가 직접 받습니다.
+- **자동 업데이트 확인과 인터넷 권한:** 앱을 열 때 하루 1회까지, GitHub 공개 API(`api.github.com/repos/kjh8078/voice-overlay/releases/latest`)에 본문 없는 HTTPS GET 요청을 보내 최신 버전 태그만 확인합니다. 음성·텍스트·개인정보는 보내지 않습니다. 모든 HTTPS 요청과 마찬가지로 접속 IP와 User-Agent(앱 버전 포함)는 GitHub에 전달됩니다. 설정 화면의 "자동 업데이트 확인"을 끄면 이 요청을 하지 않습니다. 새 버전이 있어도 자동 다운로드·설치는 하지 않고, 앱을 열었을 때 안내 창을 본 뒤 사용자가 직접 받습니다.
 - 매니페스트의 `<queries>` 선언은 권한이 아닙니다. 기기에 음성 인식 서비스가 있는지, 실행할 수 있는 앱 목록과 텍스트 공유를 받는 앱을 확인하기 위한 Android 11 이상의 패키지 가시성 선언입니다.
 - 접근성 서비스는 사용하지 않으며, 자동 클릭·자동 전송을 하지 않습니다.
 

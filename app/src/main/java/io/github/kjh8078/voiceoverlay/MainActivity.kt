@@ -39,10 +39,10 @@ object VoiceOverlayPrefs {
     const val DEFAULT_OPACITY = 85
     const val MIN_OPACITY = 30
     const val KEY_CONTINUATION_ENABLED = "continuation_enabled"
-    const val KEY_CONTINUATION_GRACE_MS = "continuation_grace_ms"
-    const val DEFAULT_CONTINUATION_GRACE_MS = 5_000
+    const val KEY_CONTINUATION_GRACE_MS = "continuation_grace_ms_v2"
+    const val DEFAULT_CONTINUATION_GRACE_MS = 8_000
     const val MIN_CONTINUATION_GRACE_MS = 2_000
-    const val MAX_CONTINUATION_GRACE_MS = 10_000
+    const val MAX_CONTINUATION_GRACE_MS = 15_000
     const val KEY_APPEND_MODE = "append_mode_notes"
     const val KEY_APPEND_BUFFER = "append_buffer_text"
     const val KEY_AUTO_UPDATE_CHECK = "auto_update_check"
@@ -820,13 +820,19 @@ class MainActivity : Activity() {
 
     private fun checkUpdate(manual: Boolean) {
         val prefs = getSharedPreferences(VoiceOverlayPrefs.PREFS_NAME, Context.MODE_PRIVATE)
-        prefs.edit().putLong(VoiceOverlayPrefs.KEY_LAST_UPDATE_CHECK_MS, System.currentTimeMillis()).apply()
+        // v0.5.4 (N7): KEY_LAST_UPDATE_CHECK_MS is saved only on success
+        // (below), so a network failure does not suppress checks for a day.
         if (manual) updateStatusText.text = "GitHub Releases에서 최신 버전을 확인 중…"
         val current = UpdateChecker.currentVersionName(this)
         Thread {
             val result = UpdateChecker.checkLatest(current)
             runOnUiThread {
                 if (isFinishing || isDestroyed) return@runOnUiThread
+                if (result != null) {
+                    prefs.edit()
+                        .putLong(VoiceOverlayPrefs.KEY_LAST_UPDATE_CHECK_MS, System.currentTimeMillis())
+                        .apply()
+                }
                 when {
                     result == null -> if (manual) {
                         updateStatusText.text = "업데이트 확인에 실패했어요. 네트워크를 확인해 주세요."
@@ -898,6 +904,18 @@ class MainActivity : Activity() {
                 Toast.LENGTH_LONG
             ).show()
             return
+        }
+
+        // v0.5.4 (N6): without POST_NOTIFICATIONS (Android 13+) the FGS
+        // notification is hidden, so its 숨기기/보이기 action is unusable.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            !hasNotificationPermission()
+        ) {
+            Toast.makeText(
+                this,
+                "알림을 허용해야 숨김/보이기 버튼을 쓸 수 있어요.",
+                Toast.LENGTH_LONG
+            ).show()
         }
 
         // Explicit start must always bring the 말로 button back, even if

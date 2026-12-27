@@ -50,7 +50,9 @@ object UpdateChecker {
             val json = JSONObject(body)
             val tag = json.optString("tag_name").trim()
             if (tag.isBlank()) return null
-            val url = json.optString("html_url").trim().ifBlank { RELEASES_URL }
+            // v0.5.4 (N7): only follow https release URLs from the API.
+            val rawUrl = json.optString("html_url").trim()
+            val url = if (rawUrl.startsWith("https://")) rawUrl else RELEASES_URL
             Result(tag, url, compareVersions(tag, currentVersion) > 0)
         } catch (_: Exception) {
             null
