@@ -12,8 +12,8 @@ android {
         // minSdk 26 (Android 8.0) guarantees TYPE_APPLICATION_OVERLAY and NotificationChannel support.
         minSdk = 26
         targetSdk = 35
-        versionCode = 21
-        versionName = "0.5.10"
+        versionCode = 29
+        versionName = "0.6.0"
 
         // Do NOT hardcode API keys or secrets in buildConfigField or gradle.properties.
     }

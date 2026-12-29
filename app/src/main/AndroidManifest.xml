@@ -19,6 +19,9 @@
     <!-- Required on Android 13+ (API 33+) to display the foreground service notification -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
+    <!-- Short vibration cue when the PoC wake word ("하이 말로") fires -->
+    <uses-permission android:name="android.permission.VIBRATE" />
+
     <!--
         Android 11+ (API 30+) package visibility declarations:
         1) RecognitionService so SpeechRecognizer.isRecognitionAvailable() works

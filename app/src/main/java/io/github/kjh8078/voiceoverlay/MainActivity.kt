@@ -50,6 +50,19 @@ object VoiceOverlayPrefs {
     const val KEY_APPEND_BUFFER = "append_buffer_text"
     const val KEY_AUTO_UPDATE_CHECK = "auto_update_check"
     const val KEY_LAST_UPDATE_CHECK_MS = "last_update_check_ms"
+    // Experimental wake word ("하이 말로"): opt-in, default off, auto-off after 1h.
+    const val KEY_WAKEWORD_ENABLED = "wakeword_enabled"
+    const val KEY_WAKEWORD_ENABLED_AT_MS = "wakeword_enabled_at_ms"
+    const val KEY_WAKEWORD_SENSITIVITY = "wakeword_sensitivity_x100"
+    const val DEFAULT_WAKEWORD_SENSITIVITY_X100 = 145
+    const val KEY_WAKEWORD_LAST_DISTANCE = "wakeword_last_distance_x1000"
+    const val KEY_WAKEWORD_LAST_THRESHOLD = "wakeword_last_threshold_x1000"
+    const val KEY_WAKEWORD_DETECT_COUNT = "wakeword_detect_count"
+    const val ACTION_WAKEWORD_CHANGED = "io.github.kjh8078.voiceoverlay.WAKEWORD_CHANGED"
+    // Experimental voice send command ("뮤즈에게 전송") during a dictation session.
+    // Default ON in this release so it can be tried immediately; the
+    // settings switch turns it off (icon tap only, as before).
+    const val KEY_VOICE_SEND_COMMAND_ENABLED = "voice_send_command_enabled"
 }
 
 /**
@@ -72,6 +85,9 @@ class MainActivity : Activity() {
 
 
     private lateinit var updateStatusText: TextView
+    private var wakeStatusText: TextView? = null
+    private var wakeEnrollSegmenter: WakeWordSegmenter? = null
+    private var wakeEnrolling = false
     private var selectedApps: List<TargetApp> = emptyList()
     private var cachedInstalledApps: List<InstalledLauncherApp> = emptyList()
 
@@ -103,6 +119,7 @@ class MainActivity : Activity() {
         super.onResume()
         refreshAppSections()
         refreshStatus()
+        renderWakeStatus()
     }
 
     private fun buildContentView(): ScrollView {
@@ -318,8 +335,143 @@ class MainActivity : Activity() {
             renderAppendStatus()
             Toast.makeText(this, "누적을 비웠어요. 다음 말하기부터 새로 쌓입니다.", Toast.LENGTH_SHORT).show()
         })
+        // Experimental: wake word "하이 말로" (experimental, opt-in, default off)
+        container.addView(subSectionTitle("실험: '하이 말로' 호출 대기"))
+        container.addView(
+            bodyText(
+                "버튼을 누르지 않고 \"하이 말로\"라고 부르면 말하기 창이 열려요. " +
+                    "내 목소리를 3번 등록해 기기 안에서만 비교하고, 음성은 저장·전송하지 않아요. " +
+                    "켜 둔 동안 마이크가 계속 대기하므로 배터리를 더 쓰고, 1시간 뒤 자동으로 꺼져요."
+            )
+        )
+        val wakeStatus = bodyText("")
+        wakeStatusText = wakeStatus
+        container.addView(wakeStatus)
+        container.addView(actionButton("'하이 말로' 목소리 등록 (3번 말하기)") {
+            startWakeEnrollment()
+        })
+        container.addView(Switch(this).apply {
+            text = "'하이 말로' 호출 대기 켜기 (실험)"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            minHeight = dp(48)
+            setPadding(0, dp(6), 0, dp(6))
+            isChecked = contPrefs.getBoolean(VoiceOverlayPrefs.KEY_WAKEWORD_ENABLED, false)
+            setOnCheckedChangeListener { _, isChecked ->
+                if (isChecked && WakeWordStore.count(this@MainActivity) < 2) {
+                    Toast.makeText(
+                        this@MainActivity,
+                        "먼저 '하이 말로' 목소리를 등록해 주세요.",
+                        Toast.LENGTH_LONG
+                    ).show()
+                    setChecked(false)
+                    return@setOnCheckedChangeListener
+                }
+                contPrefs.edit()
+                    .putBoolean(VoiceOverlayPrefs.KEY_WAKEWORD_ENABLED, isChecked)
+                    .putLong(
+                        VoiceOverlayPrefs.KEY_WAKEWORD_ENABLED_AT_MS,
+                        if (isChecked) System.currentTimeMillis() else 0L
+                    )
+                    .apply()
+                sendBroadcast(
+                    Intent(VoiceOverlayPrefs.ACTION_WAKEWORD_CHANGED).setPackage(packageName)
+                )
+                if (isChecked) {
+                    // Make sure the overlay service (mic holder) is running.
+                    sendOverlayAction(OverlayService.ACTION_SHOW_FAB)
+                    Toast.makeText(
+                        this@MainActivity,
+                        "'하이 말로' 대기를 켰어요. 1시간 뒤 자동으로 꺼져요.",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+                renderWakeStatus()
+            }
+        })
+        val sensitivityLabel = bodyText("")
+        fun renderSensitivity() {
+            val x100 = contPrefs.getInt(
+                VoiceOverlayPrefs.KEY_WAKEWORD_SENSITIVITY,
+                VoiceOverlayPrefs.DEFAULT_WAKEWORD_SENSITIVITY_X100
+            )
+            sensitivityLabel.text =
+                "호출 민감도: ${x100 / 100.0} (높을수록 잘 열리고, 오작동도 늘어요)"
+        }
+        renderSensitivity()
+        container.addView(sensitivityLabel)
+        container.addView(SeekBar(this).apply {
+            max = 95 // 1.05 .. 2.00 step 0.01
+            progress = (
+                contPrefs.getInt(
+                    VoiceOverlayPrefs.KEY_WAKEWORD_SENSITIVITY,
+                    VoiceOverlayPrefs.DEFAULT_WAKEWORD_SENSITIVITY_X100
+                ) - 105
+                ).coerceIn(0, 95)
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(bar: SeekBar?, value: Int, fromUser: Boolean) {
+                    contPrefs.edit()
+                        .putInt(VoiceOverlayPrefs.KEY_WAKEWORD_SENSITIVITY, 105 + value)
+                        .apply()
+                    renderSensitivity()
+                }
+                override fun onStartTrackingTouch(bar: SeekBar?) = Unit
+                override fun onStopTrackingTouch(bar: SeekBar?) {
+                    sendBroadcast(
+                        Intent(VoiceOverlayPrefs.ACTION_WAKEWORD_CHANGED).setPackage(packageName)
+                    )
+                }
+            })
+        })
+        container.addView(subSectionTitle("실험: 말로 전송 명령"))
+        container.addView(
+            bodyText(
+                "말하기 중에 \"뮤즈에게 전송\"이라고 말하면(앱 이름은 지정한 앱 기준) " +
+                    "아이콘을 누르지 않아도 그 앱으로 바로 보내요. 내용은 명령 앞 문장까지만 보내고, " +
+                    "\"전송해줘\"만 말하면 선택한 앱(없으면 첫 번째 앱)으로 보내요. " +
+                    "보낸다는 건 복사 후 앱을 여는 것까지이고, 앱 안의 전송 버튼은 여전히 직접 눌러야 해요. " +
+                    "내용 끝에 우연히 같은 말이 붙으면 명령으로 오인할 수 있으니, 불편하면 아래 스위치를 꺼 주세요."
+            )
+        )
+        container.addView(Switch(this).apply {
+            text = "'뮤즈에게 전송' 음성 명령 켜기 (실험)"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            minHeight = dp(48)
+            setPadding(0, dp(6), 0, dp(6))
+            isChecked = contPrefs.getBoolean(
+                VoiceOverlayPrefs.KEY_VOICE_SEND_COMMAND_ENABLED, true
+            )
+            setOnCheckedChangeListener { _, isChecked ->
+                contPrefs.edit()
+                    .putBoolean(VoiceOverlayPrefs.KEY_VOICE_SEND_COMMAND_ENABLED, isChecked)
+                    .apply()
+                Toast.makeText(
+                    this@MainActivity,
+                    if (isChecked) "음성 전송 명령을 켰어요. 말하기 중에 \"뮤즈에게 전송\"이라고 해 보세요."
+                    else "음성 전송 명령을 껐어요. 아이콘을 눌러 보내면 돼요.",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+        })
+        container.addView(actionButton("등록한 목소리 삭제") {
+            WakeWordStore.delete(this)
+            contPrefs.edit()
+                .putBoolean(VoiceOverlayPrefs.KEY_WAKEWORD_ENABLED, false)
+                .apply()
+            sendBroadcast(
+                Intent(VoiceOverlayPrefs.ACTION_WAKEWORD_CHANGED).setPackage(packageName)
+            )
+            renderWakeStatus()
+            Toast.makeText(this, "등록한 목소리를 삭제했어요.", Toast.LENGTH_SHORT).show()
+        })
+        renderWakeStatus()
+
         container.addView(
             helperText("플로팅 버튼을 길게 누르면 숨겨지고, 가장자리 탭을 누르면 다시 불러옵니다. 알림에서도 숨기기/보이기를 할 수 있어요.")
+        )
+        container.addView(
+            actionButton("말로 버튼 누른 것처럼 시작") {
+                sendOverlayAction(OverlayService.ACTION_TRIGGER_FAB)
+            }
         )
         container.addView(
             actionButton("플로팅 버튼 숨기기") {
@@ -879,6 +1031,135 @@ class MainActivity : Activity() {
 
     private fun loadSavedSettings() {
         // Settings are read live by OverlayService; nothing to preload.
+    }
+
+
+    private fun renderWakeStatus() {
+        val view = wakeStatusText ?: return
+        val prefs = getSharedPreferences(VoiceOverlayPrefs.PREFS_NAME, Context.MODE_PRIVATE)
+        val count = WakeWordStore.count(this)
+        val enabled = prefs.getBoolean(VoiceOverlayPrefs.KEY_WAKEWORD_ENABLED, false)
+        val lastDist = prefs.getInt(VoiceOverlayPrefs.KEY_WAKEWORD_LAST_DISTANCE, -1)
+        val lastThr = prefs.getInt(VoiceOverlayPrefs.KEY_WAKEWORD_LAST_THRESHOLD, -1)
+        val detects = prefs.getInt(VoiceOverlayPrefs.KEY_WAKEWORD_DETECT_COUNT, 0)
+        view.text = buildString {
+            append("등록된 목소리: ${count}개")
+            append(if (enabled) " · 호출 대기 켜짐" else " · 호출 대기 꺼짐")
+            if (lastDist >= 0 && lastThr >= 0) {
+                append("\n최근 판정 거리 ${lastDist / 1000.0} / 기준 ${lastThr / 1000.0}")
+                append(" (거리 < 기준이면 열려요) · 누적 호출 ${detects}회")
+            }
+        }
+    }
+
+    /**
+     * Enroll "하이 말로" three times. Each capture is one VAD segment;
+     * only MFCC templates are kept (raw audio dropped immediately).
+     * The overlay wake listener is paused via broadcast so the two
+     * AudioRecord users never fight over the mic.
+     */
+    private fun startWakeEnrollment() {
+        if (wakeEnrolling) return
+        if (!hasAudioPermission()) {
+            Toast.makeText(this, "마이크 권한을 먼저 허용해 주세요.", Toast.LENGTH_LONG).show()
+            requestRuntimePermissions()
+            return
+        }
+        wakeEnrolling = true
+        val collected = mutableListOf<WakeWordEngine.Template>()
+        fun captureNext() {
+            val step = collected.size + 1
+            runOnUiThread {
+                Toast.makeText(
+                    this,
+                    "${step}/3: '하이 말로'라고 말해 주세요.",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+            val segmenter = WakeWordSegmenter(
+                oneShot = true,
+                timeoutMs = 8_000L,
+                onSegment = { pcm ->
+                    val template = WakeWordEngine.extract(pcm)
+                    if (template == null) {
+                        runOnUiThread {
+                            Toast.makeText(
+                                this,
+                                "너무 짧거나 작게 들렸어요. 다시 등록해 주세요.",
+                                Toast.LENGTH_LONG
+                            ).show()
+                        }
+                        wakeEnrolling = false
+                        sendBroadcast(
+                            Intent(VoiceOverlayPrefs.ACTION_WAKEWORD_CHANGED)
+                                .setPackage(packageName)
+                        )
+                        return@WakeWordSegmenter
+                    }
+                    collected.add(template)
+                    if (collected.size < 3) {
+                        // poc5: this runs on the old segmenter thread;
+                        // let its AudioRecord release before opening
+                        // the next capture, or the mic open can fail.
+                        android.os.Handler(android.os.Looper.getMainLooper())
+                            .postDelayed({ captureNext() }, 400L)
+                    } else {
+                        val ok = WakeWordStore.save(this, collected)
+                        wakeEnrolling = false
+                        runOnUiThread {
+                            renderWakeStatus()
+                            Toast.makeText(
+                                this,
+                                if (ok) "등록 완료! 이제 호출 대기를 켜 보세요."
+                                else "등록 저장에 실패했어요.",
+                                Toast.LENGTH_LONG
+                            ).show()
+                        }
+                        sendBroadcast(
+                            Intent(VoiceOverlayPrefs.ACTION_WAKEWORD_CHANGED)
+                                .setPackage(packageName)
+                        )
+                    }
+                },
+                onTimeout = {
+                    wakeEnrolling = false
+                    runOnUiThread {
+                        Toast.makeText(
+                            this,
+                            "음성이 안 들렸어요. 조용한 곳에서 다시 등록해 주세요.",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                    sendBroadcast(
+                        Intent(VoiceOverlayPrefs.ACTION_WAKEWORD_CHANGED).setPackage(packageName)
+                    )
+                },
+                onError = { message ->
+                    wakeEnrolling = false
+                    runOnUiThread {
+                        Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+                    }
+                }
+            )
+            wakeEnrollSegmenter = segmenter
+            if (!segmenter.start()) {
+                wakeEnrolling = false
+                Toast.makeText(
+                    this,
+                    "마이크를 열 수 없어요. 다른 녹음/통화를 끝내고 다시 해 주세요.",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+        }
+        // Pause the service-side listener first, then capture.
+        sendBroadcast(
+            Intent(VoiceOverlayPrefs.ACTION_WAKEWORD_CHANGED)
+                .setPackage(packageName)
+                .putExtra("pause_for_enroll", true)
+        )
+        android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(
+            { captureNext() }, 500L
+        )
     }
 
     private fun sendOverlayAction(action: String) {

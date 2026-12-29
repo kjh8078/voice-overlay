@@ -26,6 +26,9 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
 import android.provider.Settings
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
@@ -115,6 +118,21 @@ class OverlayService : Service() {
     private val fanAppLookup = LinkedHashMap<String, TargetApp>()
 
     private var speechRecognizer: SpeechRecognizer? = null
+    // poc6: callbacks from a destroyed recognizer must not restart/collapse
+    // the session that replaced it (restart button / mic handoff races).
+    private var activeRecognizerToken: Any? = null
+    // Experimental wake word ("하이 말로"): opt-in mic segmenter, IDLE only.
+    private var wakeSegmenter: WakeWordSegmenter? = null
+    private var wakeTemplates: List<WakeWordEngine.Template> = emptyList()
+    private var wakeThreshold: Float = WakeWordEngine.DEFAULT_THRESHOLD
+    private var wakePausedForEnroll: Boolean = false
+    private var wakeCooldownUntilMs: Long = 0L
+    // poc3 anti-rewake: a wake-opened session that ends with no speech
+    // backs off (30s, 60s, 120s, ... cap 5min) instead of re-arming in
+    // 600ms and matching the same room noise again and again.
+    private var wakeOpenedSession: Boolean = false
+    private var wakeEmptyStreak: Int = 0
+    private var wakeSuppressUntilMs: Long = 0L
     private var currentState: OverlayState = OverlayState.IDLE
     private var selectedTargetApp: TargetApp? = null
     private var pendingTranscript: String? = null
@@ -334,9 +352,11 @@ class OverlayService : Service() {
         } else if (currentState == OverlayState.AWAITING_TARGET) {
             // v0.5.4 (N5): never drop a dictated sentence on timeout.
             // Copy it to the clipboard first so the user can still paste.
-            val text = pendingTranscript?.trim()
-                ?.ifBlank { null }
-                ?: accumulatedSegments.joinToString(" ").trim()
+            val text = stripVoiceSendCommand(
+                pendingTranscript?.trim()
+                    ?.ifBlank { null }
+                    ?: accumulatedSegments.joinToString(" ").trim()
+            )
             if (text.isNotBlank()) copyToClipboard(text)
             collapseAndCancel(
                 showToastMessage = if (text.isNotBlank())
@@ -363,13 +383,21 @@ class OverlayService : Service() {
     // v0.5.4 (N4): every WindowManager call goes through these helpers.
     // Permission revocation, detach races, or display transitions can
     // throw BadToken/IllegalArgument here and used to crash the service.
-    private fun safeAddView(view: View, params: WindowManager.LayoutParams): Boolean =
+    // v0.5.11: only the 말로 button itself is critical. An auxiliary
+    // window (edge tab, dismiss target, status card, fan) failing to
+    // attach must not stop the whole service; its caller already
+    // degrades (collapse / no tab / no drop target).
+    private fun safeAddView(
+        view: View,
+        params: WindowManager.LayoutParams,
+        critical: Boolean = false
+    ): Boolean =
         try {
             windowManager.addView(view, params)
             true
         } catch (_: Exception) {
             showToast("화면에 표시하지 못했어요. '다른 앱 위에 표시' 권한을 확인해 주세요.")
-            stopSelf()
+            if (critical) stopSelf()
             false
         }
 
@@ -403,11 +431,20 @@ class OverlayService : Service() {
         fabHidden = prefs().getBoolean(VoiceOverlayPrefs.KEY_FAB_HIDDEN, false)
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(context: Context?, intent: Intent?) {
-                applyOpacity()
+                if (intent?.action == VoiceOverlayPrefs.ACTION_WAKEWORD_CHANGED) {
+                    wakePausedForEnroll =
+                        intent.getBooleanExtra("pause_for_enroll", false)
+                    syncWakeWordListener()
+                    refreshNotification()
+                } else {
+                    applyOpacity()
+                }
             }
         }
         opacityReceiver = receiver
-        val filter = IntentFilter(VoiceOverlayPrefs.ACTION_UPDATE_OPACITY)
+        val filter = IntentFilter(VoiceOverlayPrefs.ACTION_UPDATE_OPACITY).apply {
+            addAction(VoiceOverlayPrefs.ACTION_WAKEWORD_CHANGED)
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
         } else {
@@ -539,9 +576,20 @@ class OverlayService : Service() {
             ACTION_HIDE_FAB -> setFabHidden(true, announce = true)
             ACTION_SHOW_FAB -> setFabHidden(false, announce = true)
             ACTION_TOGGLE_FAB -> setFabHidden(!fabHidden, announce = true)
+            // poc6: external trigger = same as tapping the 말로 button
+            // (notification action / settings button). Never cancels an
+            // open session; a second trigger while listening is ignored.
+            ACTION_TRIGGER_FAB -> {
+                if (currentState == OverlayState.IDLE) {
+                    onFloatingButtonTapped()
+                } else {
+                    showToast("이미 말하기 창이 열려 있어요.")
+                }
+            }
             else -> if (fabHidden) setFabHidden(true, announce = false)
         }
         applyOpacity()
+        syncWakeWordListener()
 
         return START_NOT_STICKY
     }
@@ -560,7 +608,8 @@ class OverlayService : Service() {
         // bottom drop target position; drop it (the next drag shows it again).
         if (sizeChanged) hideDismissTarget()
         if (sizeChanged && (currentState != OverlayState.IDLE || fanOverlayRoot != null)) {
-            collapseAndCancel(showToastMessage = null)
+            // v0.5.11: fold/unfold/rotation must not drop dictated text.
+            collapsePreservingTranscript()
         }
         val fabSizePx = dp(FAB_SIZE_DP)
         val edgeMarginPx = dp(EDGE_MARGIN_DP)
@@ -584,6 +633,7 @@ class OverlayService : Service() {
 
     override fun onDestroy() {
         serviceDestroyed = true
+        stopWakeSegmenter()
         pendingRecognizerReset?.let { mainHandler.removeCallbacks(it) }
         pendingRecognizerReset = null
         mainHandler.removeCallbacks(listeningWatchdog)
@@ -608,7 +658,7 @@ class OverlayService : Service() {
         super.onDestroy()
     }
 
-    private fun startForegroundWithType(): Boolean {
+    private fun buildNotification(): Notification {
         val openAppIntent = Intent(this, MainActivity::class.java)
         val pendingIntent = PendingIntent.getActivity(
             this,
@@ -619,10 +669,24 @@ class OverlayService : Service() {
 
         val notification: Notification = Notification.Builder(this, CHANNEL_ID)
             .setContentTitle("말로 AI 실행 중")
-            .setContentText("가장자리 플로팅 버튼을 눌러 말하고 AI 앱을 선택하세요.")
+            .setContentText(
+                if (wakeSegmenter?.isRunning == true)
+                    "'하이 말로' 호출 대기 중 (실험) · 1시간 뒤 자동 꺼짐"
+                else
+                    "가장자리 플로팅 버튼을 눌러 말하고 AI 앱을 선택하세요."
+            )
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .setContentIntent(pendingIntent)
             .setOngoing(true)
+            .addAction(
+                android.R.drawable.ic_btn_speak_now,
+                "말로 시작",
+                PendingIntent.getService(
+                    this, 2,
+                    Intent(this, OverlayService::class.java).setAction(ACTION_TRIGGER_FAB),
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                )
+            )
             .addAction(
                 android.R.drawable.ic_menu_close_clear_cancel,
                 if (fabHidden) "버튼 보이기" else "버튼 숨기기",
@@ -633,7 +697,26 @@ class OverlayService : Service() {
                 )
             )
             .build()
+        return notification
+    }
 
+    /**
+     * v0.5.11: refreshing the hide/show action label only needs
+     * NotificationManager.notify(). Re-calling startForeground() for a
+     * microphone FGS from a background-ish state (notification action,
+     * long-press) can throw on Android 14+ and used to stop the service.
+     */
+    private fun refreshNotification() {
+        try {
+            val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            manager.notify(NOTIFICATION_ID, buildNotification())
+        } catch (_: Exception) {
+            // Label refresh is cosmetic; never take the button down for it.
+        }
+    }
+
+    private fun startForegroundWithType(): Boolean {
+        val notification = buildNotification()
         return try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                 startForeground(
@@ -702,6 +785,8 @@ class OverlayService : Service() {
         var longPressFired = false
         val longPressRunnable = Runnable {
             longPressFired = true
+            // v0.5.11: hiding mid-gesture must not leave the drop target up.
+            hideDismissTarget()
             setFabHidden(true, announce = true)
         }
         val touchSlop = ViewConfiguration.get(this).scaledTouchSlop
@@ -725,6 +810,10 @@ class OverlayService : Service() {
                 }
 
                 MotionEvent.ACTION_MOVE -> {
+                    // v0.5.11: after a long-press hide, ignore the rest of
+                    // this gesture so it cannot start a drag (and re-show
+                    // the "× 종료" target) on the hidden button.
+                    if (longPressFired) return@setOnTouchListener true
                     val dx = (event.rawX - touchDownX).toInt()
                     val dy = (event.rawY - touchDownY).toInt()
                     if (abs(dx) > touchSlop || abs(dy) > touchSlop) {
@@ -754,6 +843,7 @@ class OverlayService : Service() {
                     mainHandler.removeCallbacks(longPressRunnable)
                     if (longPressFired) {
                         // Already hidden by long-press; swallow the release.
+                        hideDismissTarget()
                     } else if (isDragging) {
                         val dropOnTarget = dismissTarget != null &&
                             isOverDismissTarget(
@@ -787,7 +877,7 @@ class OverlayService : Service() {
         // e.g. overlay permission revoked between check and addView.
         // Keep fabButton null so the next start retries instead of
         // crashing the service (button gone for good).
-        if (!safeAddView(button, params)) {
+        if (!safeAddView(button, params, critical = true)) {
             fabButton = null
             fabParams = null
             return
@@ -831,7 +921,7 @@ class OverlayService : Service() {
         fabHidden = hidden
         prefs().edit().putBoolean(VoiceOverlayPrefs.KEY_FAB_HIDDEN, hidden).apply()
         if (hidden) {
-            if (currentState != OverlayState.IDLE) collapseAndCancel(showToastMessage = null)
+            if (currentState != OverlayState.IDLE) collapsePreservingTranscript()
             fabButton?.visibility = View.GONE
             showEdgeTab()
             if (announce) showToast("버튼을 숨겼어요. 가장자리 탭을 누르면 다시 불러옵니다.")
@@ -843,7 +933,7 @@ class OverlayService : Service() {
             applyOpacity()
             if (announce) showToast("버튼을 불러왔어요.")
         }
-        startForegroundWithType() // refresh notification hide/show action label
+        refreshNotification() // refresh notification hide/show action label
     }
 
     private fun showEdgeTab() {
@@ -1006,10 +1096,14 @@ class OverlayService : Service() {
             return
         }
         try {
+            val token = Any()
+            activeRecognizerToken = token
             speechRecognizer = SpeechRecognizer.createSpeechRecognizer(this).apply {
             setRecognitionListener(object : RecognitionListener {
+                private fun stale() = token !== activeRecognizerToken
                 override fun onReadyForSpeech(params: Bundle?) { mainHandler.post { onReadyForSpeechMain(params) } }
                 private fun onReadyForSpeechMain(params: Bundle?) {
+                    if (stale()) return
                     if (currentState == OverlayState.LISTENING) {
                         armInactivityWatchdog()
                         ensureCountdownTick()
@@ -1019,6 +1113,7 @@ class OverlayService : Service() {
 
                 override fun onBeginningOfSpeech() { mainHandler.post { onBeginningOfSpeechMain() } }
                 private fun onBeginningOfSpeechMain() {
+                    if (stale()) return
                     if (currentState == OverlayState.LISTENING) {
                         // v0.5.6: speech started -> silence deadline from
                         // now, countdown stays. Do NOT disarm everything:
@@ -1032,6 +1127,7 @@ class OverlayService : Service() {
 
                 override fun onRmsChanged(rmsdB: Float) { mainHandler.post { onRmsChangedMain(rmsdB) } }
                 private fun onRmsChangedMain(rmsdB: Float) {
+                    if (stale()) return
                     if (currentState != OverlayState.LISTENING) return
                     // v0.5.10: RMS is only an "audio is still arriving" hint
                     // for the inactivity watchdog. It does NOT touch
@@ -1052,6 +1148,7 @@ class OverlayService : Service() {
 
                 override fun onEndOfSpeech() { mainHandler.post { onEndOfSpeechMain() } }
                 private fun onEndOfSpeechMain() {
+                    if (stale()) return
                     if (currentState == OverlayState.LISTENING) {
                         // Full silence window starts when speech ends.
                         if (accumulatedSegments.isNotEmpty() || lastPartial.isNotBlank()) {
@@ -1064,6 +1161,7 @@ class OverlayService : Service() {
 
                 override fun onError(error: Int) { mainHandler.post { onErrorMain(error) } }
                 private fun onErrorMain(error: Int) {
+                    if (stale()) return
                     recognizerActive = false
                     if (currentState != OverlayState.LISTENING) return
                     armInactivityWatchdog()
@@ -1082,9 +1180,14 @@ class OverlayService : Service() {
                     // user what failed. Normal pause outcomes (NO_MATCH /
                     // SPEECH_TIMEOUT / BUSY) while waiting for speech are
                     // not failures and do not count.
+                    // poc5: ERROR_AUDIO usually means the mic was still
+                    // being handed over (wake listener / previous session),
+                    // not a real failure; retry it like BUSY instead of
+                    // counting toward the 3-strike stop.
                     val pauseOutcome = error == SpeechRecognizer.ERROR_NO_MATCH ||
                         error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT ||
-                        error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY
+                        error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY ||
+                        error == SpeechRecognizer.ERROR_AUDIO
                     if (!pauseOutcome) {
                         if (error == lastTransientErrorCode) {
                             consecutiveTransientErrors++
@@ -1117,7 +1220,11 @@ class OverlayService : Service() {
                     ) {
                         emptyContinuationRestarts++
                         refreshListeningTitle()
-                        val delay = if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) 700L else RESTART_DELAY_MS
+                        val delay = when (error) {
+                            SpeechRecognizer.ERROR_AUDIO -> 900L
+                            SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> 700L
+                            else -> RESTART_DELAY_MS
+                        }
                         mainHandler.postDelayed({
                             if (currentState == OverlayState.LISTENING && !isCollapsing &&
                                 System.currentTimeMillis() < effectiveDeadlineMs()
@@ -1139,6 +1246,7 @@ class OverlayService : Service() {
 
                 override fun onResults(results: Bundle?) { mainHandler.post { onResultsMain(results) } }
                 private fun onResultsMain(results: Bundle?) {
+                    if (stale()) return
                     recognizerActive = false
                     if (currentState != OverlayState.LISTENING) return
                     // v0.5.10: a result arrived -> the recognizer is working;
@@ -1167,6 +1275,11 @@ class OverlayService : Service() {
                         }
                         return
                     }
+                    // Experimental voice send command: "뮤즈에게 전송" at the end of
+                    // a segment sends the accumulated dictation to that app
+                    // without an icon tap. Checked before merging so the
+                    // command itself never lands in the sent text.
+                    if (handleVoiceSendCommand(segment)) return
                     mergeSegment(segment)
                     emptyContinuationRestarts = 0
                     lastPartial = ""
@@ -1184,7 +1297,12 @@ class OverlayService : Service() {
                     val joined = accumulatedSegments.joinToString(" ")
                     pendingTranscript = joined
                     fanTranscriptText?.text = "\u201C$joined\u201D"
-                    fanTargetHintText?.text = "다 말했으면 '완료', 더 말하려면 그냥 이어서 말씀하세요. '이어 말하기'를 누르면 대기 시간이 늘어납니다."
+                    fanTargetHintText?.text =
+                        if (prefs().getBoolean(VoiceOverlayPrefs.KEY_VOICE_SEND_COMMAND_ENABLED, true)) {
+                            "다 말했으면 \"뮤즈에게 전송\"이라고 말하거나 '완료'를 누르세요. 더 말하려면 그냥 이어서 말씀하세요."
+                        } else {
+                            "다 말했으면 '완료', 더 말하려면 그냥 이어서 말씀하세요. '이어 말하기'를 누르면 대기 시간이 늘어납니다."
+                        }
                     armSilenceGrace()
                     armInactivityWatchdog()
                     // Restart recognizer shortly to catch a continuation.
@@ -1197,6 +1315,7 @@ class OverlayService : Service() {
 
                 override fun onPartialResults(partialResults: Bundle?) { mainHandler.post { onPartialResultsMain(partialResults) } }
                 private fun onPartialResultsMain(partialResults: Bundle?) {
+                    if (stale()) return
                     if (currentState != OverlayState.LISTENING) return
                     armInactivityWatchdog()
                     val partial = partialResults
@@ -1249,6 +1368,11 @@ class OverlayService : Service() {
             return
         }
 
+        // Free the mic for SpeechRecognizer; wake listening resumes
+        // when the session collapses back to IDLE.
+        // poc5: if the wake listener held the mic, give the audio HAL a
+        // beat to hand it over before starting the recognizer.
+        val wakeHeldMic = stopWakeSegmenter()
         selectedTargetApp = null
         pendingTranscript = null
         accumulatedSegments.clear()
@@ -1272,7 +1396,15 @@ class OverlayService : Service() {
         // v0.5.5: 30s to start speaking (was: 5s continuation grace armed
         // at tap time, which finalized/closed before speech began).
         armInitialListenWindow()
-        startListening()
+        if (wakeHeldMic) {
+            mainHandler.postDelayed({
+                if (currentState == OverlayState.LISTENING && !isCollapsing) {
+                    startListeningInternal()
+                }
+            }, MIC_HANDOFF_DELAY_MS)
+        } else {
+            startListening()
+        }
     }
 
     private fun showExpandedFan(apps: List<TargetApp>) {
@@ -1600,7 +1732,7 @@ class OverlayService : Service() {
         card.addView(hintView)
 
         val continueBtn = Button(this).apply {
-            text = "이어 말하기 (대기 시간 연장)"
+            text = "이어 말하기"
             isAllCaps = false
             setTextColor(Color.WHITE)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
@@ -1616,12 +1748,46 @@ class OverlayService : Service() {
                 setStroke(dp(1), Color.WHITE)
             }
             layoutParams = LinearLayout.LayoutParams(
+                0,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                1f
+            ).apply { rightMargin = dp(6) }
+            setOnClickListener { extendContinuation() }
+        }
+        // poc6: manual recognizer restart when it goes deaf mid-session.
+        val restartBtn = Button(this).apply {
+            text = "음성인식 다시 켜기"
+            isAllCaps = false
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            setTypeface(typeface, Typeface.BOLD)
+            minHeight = dp(48)
+            minimumHeight = dp(44)
+            isFocusable = false
+            isFocusableInTouchMode = false
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(10).toFloat()
+                setColor(Color.parseColor("#B45309"))
+                setStroke(dp(1), Color.WHITE)
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                0,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                1f
+            )
+            setOnClickListener { restartRecognition() }
+        }
+        val actionRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply { bottomMargin = dp(6) }
-            setOnClickListener { extendContinuation() }
         }
-        card.addView(continueBtn)
+        actionRow.addView(continueBtn)
+        actionRow.addView(restartBtn)
+        card.addView(actionRow)
 
 
         card.addView(TextView(this).apply {
@@ -1867,6 +2033,130 @@ class OverlayService : Service() {
         }
     }
 
+    /**
+     * poc6: "음성인식 다시 켜기" in the fan. When recognition goes deaf
+     * mid-session (mic handoff race, engine stall), rebuild the
+     * recognizer in place instead of closing the fan and losing the
+     * sentence. Accumulated text is kept; stale callbacks from the old
+     * recognizer are ignored via activeRecognizerToken.
+     */
+    private fun restartRecognition() {
+        if (currentState == OverlayState.IDLE || isCollapsing) return
+        if (currentState == OverlayState.AWAITING_TARGET) {
+            currentState = OverlayState.LISTENING
+        }
+        // Keep any partial as a segment so nothing heard is lost.
+        if (lastPartial.isNotBlank()) {
+            mergeSegment(lastPartial)
+            lastPartial = ""
+        }
+        val old = speechRecognizer
+        speechRecognizer = null
+        activeRecognizerToken = null
+        recognizerActive = false
+        recognizerGeneration++
+        try { old?.cancel() } catch (_: Exception) { }
+        try { old?.destroy() } catch (_: Exception) { }
+        consecutiveTransientErrors = 0
+        lastTransientErrorCode = -1
+        emptyContinuationRestarts = 0
+        sessionStartedAtMs = System.currentTimeMillis()
+        if (accumulatedSegments.isEmpty()) {
+            inContinuation = false
+            speechStarted = false
+            armInitialListenWindow()
+        } else {
+            inContinuation = true
+            pendingTranscript = accumulatedSegments.joinToString(" ")
+            armSilenceGrace()
+        }
+        armInactivityWatchdog()
+        refreshListeningTitle()
+        fanTargetHintText?.text = "음성인식을 다시 켰어요. 이어서 말씀하세요."
+        showToast("음성인식을 다시 켰어요.")
+        mainHandler.postDelayed({
+            if (currentState == OverlayState.LISTENING && !isCollapsing) {
+                startListeningInternal()
+            }
+        }, MIC_HANDOFF_DELAY_MS)
+    }
+
+    /**
+     * Experimental voice send command. If [segment] ends with "<앱>에게 전송"
+     * (or is a bare "전송해줘"), send the accumulated dictation to that
+     * app via the same copy + ACTION_SEND path as an icon tap and return
+     * true. The in-app send button is still pressed by the user; this
+     * only replaces the 완료/icon taps. Returns false for normal dictation.
+     */
+    private fun voiceCommandCandidates(apps: List<TargetApp>): List<VoiceCommandCandidate> =
+        apps.map { app ->
+            VoiceCommandCandidate(
+                app.id,
+                VoiceCommandParser.aliasesFor(app.id, app.displayName, app.packageName)
+            )
+        }
+
+    /**
+     * poc4: strip a trailing "뮤즈에게 보내줘" command from text that is
+     * about to be copied/sent, whichever path produced it (partial merged
+     * by 완료/icon tap, command split across segments, clipboard preserve).
+     */
+    private fun stripVoiceSendCommand(text: String): String {
+        if (!prefs().getBoolean(VoiceOverlayPrefs.KEY_VOICE_SEND_COMMAND_ENABLED, true)) {
+            return text.trim()
+        }
+        val apps = TargetAppRepository.loadSelectedApps(this)
+        if (apps.isEmpty()) return text.trim()
+        return VoiceCommandParser.stripTrailingCommand(text, voiceCommandCandidates(apps))
+    }
+
+    private fun handleVoiceSendCommand(segment: String): Boolean {
+        if (!prefs().getBoolean(VoiceOverlayPrefs.KEY_VOICE_SEND_COMMAND_ENABLED, true)) {
+            return false
+        }
+        val apps = TargetAppRepository.loadSelectedApps(this)
+        if (apps.isEmpty()) return false
+        val candidates = voiceCommandCandidates(apps)
+        val command = VoiceCommandParser.parse(segment, candidates) ?: return false
+
+        if (command.contentBefore.isNotBlank()) mergeSegment(command.contentBefore)
+        lastPartial = ""
+        speechStarted = true
+        lastVoiceActivityMs = System.currentTimeMillis()
+        // poc4: a command split across segments can leave "뮤즈에게" (or
+        // even the whole command) at the end of the accumulated text.
+        val joined = VoiceCommandParser.stripTrailingAppAddress(
+            stripVoiceSendCommand(accumulatedSegments.joinToString(" ").trim()),
+            candidates
+        )
+        val target = command.targetAppId?.let { id -> apps.firstOrNull { it.id == id } }
+            ?: selectedTargetApp
+            ?: apps.firstOrNull()
+
+        if (joined.isBlank() || target == null) {
+            // Command heard but nothing to send yet: stay listening.
+            fanTargetHintText?.text =
+                "보낼 문장이 없어요. 먼저 내용을 말씀한 뒤 \"뮤즈에게 전송\"이라고 해 주세요."
+            showToast("보낼 문장이 없어요. 내용을 먼저 말씀해 주세요.")
+            inContinuation = true
+            armSilenceGrace()
+            armInactivityWatchdog()
+            mainHandler.postDelayed({
+                if (currentState == OverlayState.LISTENING && !isCollapsing) {
+                    startListeningInternal()
+                }
+            }, RESTART_DELAY_MS)
+            return true
+        }
+
+        disarmSilenceGrace()
+        recognizerGeneration++
+        try { speechRecognizer?.stopListening() } catch (_: Exception) { }
+        showToast("'${target.displayName}에게 전송' 음성 명령으로 보낼게요.")
+        finalizeAndLaunch(joined, target)
+        return true
+    }
+
     /** Silence grace expired (or user tapped 완료): finalize accumulated text. */
     private fun finalizeAfterSilenceGrace() {
         if (currentState == OverlayState.IDLE || isCollapsing) return
@@ -1876,6 +2166,31 @@ class OverlayService : Service() {
         }
         val joined = accumulatedSegments.joinToString(" ").trim()
             .ifBlank { pendingTranscript?.trim().orEmpty() }
+        // poc4: the command can reach here inside the transcript (partial
+        // merged by 완료/icon tap, or split across segments). Treat a
+        // trailing "뮤즈에게 보내줘" as the command it is: send only the
+        // dictation before it, to that app, never the command itself.
+        if (joined.isNotBlank() &&
+            prefs().getBoolean(VoiceOverlayPrefs.KEY_VOICE_SEND_COMMAND_ENABLED, true)
+        ) {
+            val apps = TargetAppRepository.loadSelectedApps(this)
+            val candidates = voiceCommandCandidates(apps)
+            val command = VoiceCommandParser.parse(joined, candidates)
+            if (command != null) {
+                val content = VoiceCommandParser.stripTrailingCommand(joined, candidates)
+                val target = command.targetAppId?.let { id -> apps.firstOrNull { it.id == id } }
+                    ?: selectedTargetApp
+                    ?: apps.firstOrNull()
+                if (content.isBlank() || target == null) {
+                    collapseAndCancel(
+                        showToastMessage = "보낼 문장이 없어요. 내용을 먼저 말씀해 주세요."
+                    )
+                    return
+                }
+                finalizeAndLaunch(content, target)
+                return
+            }
+        }
         if (joined.isBlank()) {
             // Speech/noise began but no words arrived: go back to a
             // fresh 30s first-words window (countdown visible) rather
@@ -1937,18 +2252,25 @@ class OverlayService : Service() {
         currentState = OverlayState.IDLE
         selectedTargetApp = null
         pendingTranscript = null
+        wakeOpenedSession = false
+        wakeEmptyStreak = 0
+        wakeCooldownUntilMs = System.currentTimeMillis() + WAKE_REFRACTORY_MS
+        wakeSuppressUntilMs = wakeCooldownUntilMs
+        syncWakeWordListener(delayMs = WAKE_REFRACTORY_MS)
 
         // Android 10+ blocks clipboard reads from a non-focused overlay,
         // so the old "include clipboard" option was removed (v0.5): only
         // the recognized transcript is copied.
-        val finalText = transcript.trim()
+        // poc4: last line of defence — a trailing voice command must
+        // never be copied or sent as part of the dictation.
+        val finalText = stripVoiceSendCommand(transcript)
 
         val resolved = TargetAppRepository.resolveEffectiveTarget(packageManager, targetApp)
         val isSamsungNotes = targetApp.id == "samsung_notes" ||
             resolved.resolvedPackageName == "com.samsung.android.app.notes"
         val appendMode = prefs().getBoolean(VoiceOverlayPrefs.KEY_APPEND_MODE, true)
         if (isSamsungNotes && appendMode) {
-            deliverAppendToSamsungNotes(transcript.trim(), resolved)
+            deliverAppendToSamsungNotes(finalText, resolved)
             return
         }
 
@@ -2073,6 +2395,154 @@ class OverlayService : Service() {
         showToast("복사했어요. 삼성 노트 기존 노트에 붙여넣으면 이어집니다. 누적 ${newBuffer.length}자.")
     }
 
+
+    // ---- Experimental wake word ("하이 말로") -------------------------------------
+    // Opt-in only (default off), IDLE only, auto-off after 1 hour.
+    // Audio is compared on-device against enrolled MFCC templates and
+    // never stored or sent. Detection opens the same fan+listening flow
+    // as a button tap; sending still requires the user's own tap.
+
+    private fun syncWakeWordListener(delayMs: Long = 0L) {
+        if (delayMs > 0L) {
+            mainHandler.postDelayed({ updateWakeWordListener() }, delayMs)
+        } else {
+            updateWakeWordListener()
+        }
+    }
+
+    /** Returns true when a wake listener was actually holding the mic. */
+    private fun stopWakeSegmenter(): Boolean {
+        val segmenter = wakeSegmenter ?: return false
+        wakeSegmenter = null
+        val wasRunning = segmenter.isRunning
+        segmenter.stop() // poc5: synchronous mic release (bounded join)
+        return wasRunning
+    }
+
+    private fun updateWakeWordListener() {
+        if (serviceDestroyed) return
+        val enabled = prefs().getBoolean(VoiceOverlayPrefs.KEY_WAKEWORD_ENABLED, false)
+        if (!enabled || wakePausedForEnroll || currentState != OverlayState.IDLE ||
+            !hasAudioPermission()
+        ) {
+            stopWakeSegmenter()
+            return
+        }
+        val enabledAt = prefs().getLong(VoiceOverlayPrefs.KEY_WAKEWORD_ENABLED_AT_MS, 0L)
+        if (enabledAt > 0L && System.currentTimeMillis() - enabledAt > WAKEWORD_AUTO_OFF_MS) {
+            prefs().edit()
+                .putBoolean(VoiceOverlayPrefs.KEY_WAKEWORD_ENABLED, false)
+                .apply()
+            stopWakeSegmenter()
+            refreshNotification()
+            showToast("'하이 말로' 대기가 1시간 지나 자동으로 꺼졌어요.")
+            return
+        }
+        wakeTemplates = WakeWordStore.load(this)
+        if (wakeTemplates.size < 2) {
+            stopWakeSegmenter()
+            return
+        }
+        val suppressLeft = wakeSuppressUntilMs - System.currentTimeMillis()
+        if (suppressLeft > 0L) {
+            stopWakeSegmenter()
+            mainHandler.postDelayed({ updateWakeWordListener() }, suppressLeft + 100L)
+            return
+        }
+        // poc3: clamp legacy 1.80 pref; that threshold matched plain speech.
+        val sensitivity = (prefs().getInt(
+            VoiceOverlayPrefs.KEY_WAKEWORD_SENSITIVITY,
+            VoiceOverlayPrefs.DEFAULT_WAKEWORD_SENSITIVITY_X100
+        ) / 100f).coerceIn(1.05f, 1.60f)
+        wakeThreshold = WakeWordEngine.calibrateThreshold(wakeTemplates, sensitivity)
+        if (wakeSegmenter?.isRunning == true) return
+        var segmenterRef: WakeWordSegmenter? = null
+        val segmenter = WakeWordSegmenter(
+            oneShot = false,
+            onSegment = { pcm ->
+                if (wakeSegmenter === segmenterRef) handleWakeSegment(pcm)
+            },
+            onError = {
+                mainHandler.post {
+                    if (wakeSegmenter !== segmenterRef) return@post
+                    stopWakeSegmenter()
+                    refreshNotification()
+                    showToast("'하이 말로' 대기를 멈췄어요. 마이크가 다른 앱에 쓰이고 있을 수 있어요.")
+                }
+            }
+        )
+        segmenterRef = segmenter
+        wakeSegmenter = segmenter
+        if (!segmenter.start()) {
+            wakeSegmenter = null
+            showToast("'하이 말로' 대기를 시작할 수 없어요. 마이크 상태를 확인해 주세요.")
+            return
+        }
+        refreshNotification()
+        // Re-check the 1-hour auto-off even if nothing is ever said.
+        mainHandler.postDelayed({ updateWakeWordListener() }, 60_000L)
+    }
+
+    /** Runs on the segmenter thread. */
+    private fun handleWakeSegment(pcm: FloatArray) {
+        if (System.currentTimeMillis() < wakeCooldownUntilMs) return
+        val candidate = WakeWordEngine.extract(pcm) ?: return
+        val templates = wakeTemplates
+        if (templates.isEmpty()) return
+        val distance = WakeWordEngine.bestDistance(candidate, templates)
+        val threshold = wakeThreshold
+        // Keep the last score visible in settings for tuning.
+        prefs().edit()
+            .putInt(
+                VoiceOverlayPrefs.KEY_WAKEWORD_LAST_DISTANCE,
+                (distance.coerceAtMost(99f) * 1000).toInt()
+            )
+            .putInt(
+                VoiceOverlayPrefs.KEY_WAKEWORD_LAST_THRESHOLD,
+                (threshold * 1000).toInt()
+            )
+            .apply()
+        if (distance >= threshold) return
+        // poc3: one lucky template is not enough; at least two enrolled
+        // samples must agree, which kills most TV/room-speech matches.
+        if (templates.size >= 2 &&
+            WakeWordEngine.closeTemplateCount(candidate, templates, threshold * 1.15f) < 2
+        ) return
+        wakeCooldownUntilMs = System.currentTimeMillis() + WAKE_REFRACTORY_MS
+        mainHandler.post {
+            if (serviceDestroyed || currentState != OverlayState.IDLE) return@post
+            val count = prefs().getInt(VoiceOverlayPrefs.KEY_WAKEWORD_DETECT_COUNT, 0)
+            prefs().edit()
+                .putInt(VoiceOverlayPrefs.KEY_WAKEWORD_DETECT_COUNT, count + 1)
+                .apply()
+            vibrateShort()
+            wakeOpenedSession = true
+            // poc5: do not stop here; onFloatingButtonTapped stops the
+            // segmenter synchronously and delays recognizer start for
+            // the mic handoff.
+            refreshNotification()
+            onFloatingButtonTapped()
+        }
+    }
+
+    private fun vibrateShort() {
+        try {
+            val vibrator: Vibrator? =
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    (getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager)
+                        ?.defaultVibrator
+                } else {
+                    @Suppress("DEPRECATION")
+                    getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+                }
+            vibrator?.vibrate(
+                VibrationEffect.createOneShot(120L, VibrationEffect.DEFAULT_AMPLITUDE)
+            )
+        } catch (_: Exception) {
+            // Vibration is only a cue; never block the flow on it.
+        }
+    }
+
     private fun copyToClipboard(text: String) {
         try {
             val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
@@ -2080,6 +2550,30 @@ class OverlayService : Service() {
         } catch (_: Exception) {
             // Clipboard write errors are rare, avoid crashing the overlay service.
         }
+    }
+
+    /**
+     * v0.5.11: collapse for reasons the user did not choose as "cancel"
+     * (screen resize, hiding the button). Any dictated text is copied to
+     * the clipboard first, mirroring the AWAITING_TARGET timeout path,
+     * so a fold/unfold or long-press hide never loses the sentence.
+     */
+    private fun collapsePreservingTranscript() {
+        val pending = pendingTranscript?.trim().orEmpty()
+        val text = stripVoiceSendCommand(
+            if (pending.isNotBlank()) {
+                pending
+            } else {
+                if (lastPartial.isNotBlank()) mergeSegment(lastPartial)
+                accumulatedSegments.joinToString(" ").trim()
+            }
+        )
+        if (text.isNotBlank()) copyToClipboard(text)
+        collapseAndCancel(
+            showToastMessage = if (text.isNotBlank())
+                "문장을 클립보드에 복사했어요. 붙여넣어 사용하세요."
+            else null
+        )
     }
 
     /**
@@ -2098,6 +2592,20 @@ class OverlayService : Service() {
     private fun collapseAndCancel(showToastMessage: String?) {
         if (isCollapsing) return
         isCollapsing = true
+        // poc3: decide wake re-arm delay before state is cleared below.
+        val hadSpeech = speechStarted || accumulatedSegments.isNotEmpty() ||
+            lastPartial.isNotBlank() || !pendingTranscript.isNullOrBlank()
+        val wakeRearmDelayMs: Long = when {
+            wakeOpenedSession && !hadSpeech -> {
+                wakeEmptyStreak++
+                minOf(30_000L shl (wakeEmptyStreak - 1).coerceAtMost(4), 300_000L)
+            }
+            wakeOpenedSession -> { wakeEmptyStreak = 0; WAKE_REFRACTORY_MS }
+            else -> WAKE_REFRACTORY_MS
+        }
+        wakeOpenedSession = false
+        wakeSuppressUntilMs = System.currentTimeMillis() + wakeRearmDelayMs
+        wakeCooldownUntilMs = wakeSuppressUntilMs
         mainHandler.removeCallbacks(listeningWatchdog)
         disarmSilenceGrace()
         accumulatedSegments.clear()
@@ -2127,6 +2635,7 @@ class OverlayService : Service() {
                 initSpeechRecognizer()
             }
             isCollapsing = false
+            syncWakeWordListener(delayMs = wakeRearmDelayMs)
         }
         pendingRecognizerReset = reset
         mainHandler.post(reset)
@@ -2264,5 +2773,13 @@ return checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.P
         const val ACTION_HIDE_FAB = "io.github.kjh8078.voiceoverlay.HIDE_FAB"
         const val ACTION_SHOW_FAB = "io.github.kjh8078.voiceoverlay.SHOW_FAB"
         const val ACTION_TOGGLE_FAB = "io.github.kjh8078.voiceoverlay.TOGGLE_FAB"
+        const val ACTION_TRIGGER_FAB = "io.github.kjh8078.voiceoverlay.TRIGGER_FAB"
+        private const val WAKEWORD_AUTO_OFF_MS = 60L * 60L * 1000L
+        // poc3: after any session, wake listening stays off this long so
+        // the tail of the same conversation cannot re-open the fan.
+        private const val WAKE_REFRACTORY_MS = 10_000L
+        // poc5: mic handoff pause between wake AudioRecord release and
+        // SpeechRecognizer start.
+        private const val MIC_HANDOFF_DELAY_MS = 400L
     }
 }
